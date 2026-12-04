@@ -56,7 +56,7 @@ describe('Asset Maintenance end-to-end fixture', () => {
     $$.restore();
   });
 
-  it('runs validate -> plan -> apply -> plan (no-op), and blocks unreviewed rule destruction', async () => {
+  it('runs validate -> plan -> apply -> plan (no-op), and blocks incomplete cascade inventories', async () => {
     const result = await Data360Validate.run(['-f', FIXTURE_PATH]);
     expect(result).to.deep.equal({ valid: true, resourceCount: 31 });
 

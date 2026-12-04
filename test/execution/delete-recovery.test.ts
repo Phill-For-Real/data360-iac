@@ -153,6 +153,182 @@ describe('Uncertain deletion recovery', () => {
     expect((await store.read(fingerprint)).resources.map((entry) => entry.type)).to.deep.equal(['Connection']);
     expect(client.calls.every((request) => request.method === 'GET')).to.equal(true);
   });
+
+  for (const [instanceUrl, lightningOrigin] of [
+    ['https://example.my.salesforce.com', 'https://example.lightning.force.com'],
+    ['https://example--dev.sandbox.my.salesforce.com', 'https://example--dev.sandbox.lightning.force.com'],
+    ['https://example.lightning.force.com', 'https://example.lightning.force.com'],
+  ]) {
+    it(`links the active target to the user's org at ${instanceUrl}`, async () => {
+      const store = new StateStore(new StatePaths(directory, 'test-org', 'default'));
+      const state = await store.init({ ...fingerprint, instanceUrl });
+      state.resources.push({
+        kind: 'resource',
+        type: 'ActivationTarget',
+        name: 'target',
+        id: 'target-1',
+        dependencies: [],
+        deletionPending: 'dispatching',
+      });
+      const client = new FakeConnectRestClient();
+      client.on('GET', '/ssot/activation-targets/target-1', () => ({ id: 'target-1', status: 'ACTIVE' }));
+      const result = await new DestroyExecutor({
+        graph: DependencyGraph.build(manifest),
+        state,
+        store,
+        ctx: { client },
+        protectedKeys: new Set(),
+        reconcileOnly: true,
+        deletionPolling: { attempts: 1 },
+      }).run();
+      expect(result.failure?.error.message).to.include(`${lightningOrigin}/lightning/r/ActivationTarget/target-1/view`);
+      expect(result.failure?.error.message).to.include('Delete the activation target manually');
+      expect(client.calls.every((request) => request.method === 'GET')).to.equal(true);
+    });
+  }
+
+  it('resumes destroy after manual target deletion confirmed by an SDK absence error', async () => {
+    const store = new StateStore(new StatePaths(directory, 'test-org', 'default'));
+    const state = await store.init(fingerprint);
+    state.resources.push(
+      {
+        kind: 'resource',
+        type: 'ActivationTarget',
+        name: 'target',
+        id: 'target-1',
+        dependencies: [],
+        deletionPending: 'dispatching',
+      },
+      { kind: 'resource', type: 'Connection', name: 'connection', id: 'connection-1', dependencies: [] }
+    );
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/activation-targets/target-1', () => {
+      throw Object.assign(new Error('Activation target not found for Id: target-1'), { name: 'ITEM_NOT_FOUND' });
+    });
+    client.on('DELETE', '/ssot/connections/connection-1', () => ({}));
+    const result = await new DestroyExecutor({
+      graph: DependencyGraph.build(manifest),
+      state,
+      store,
+      ctx: { client },
+      protectedKeys: new Set(),
+      deletionPolling: { attempts: 1 },
+    }).run();
+    expect(result.failure).to.be.undefined;
+    expect((await store.read(fingerprint)).resources).to.have.length(0);
+    expect(client.calls.filter((request) => request.method === 'DELETE').map((request) => request.path)).to.deep.equal([
+      '/ssot/connections/connection-1',
+    ]);
+  });
+
+  it('reports a provider rejection while preserving tracking and blocking DELETE replay', async () => {
+    const store = new StateStore(new StatePaths(directory, 'test-org', 'default'));
+    let state = await store.init(fingerprint);
+    state.resources.push({
+      kind: 'resource',
+      type: 'ActivationTarget',
+      name: 'target',
+      id: 'target-1',
+      dependencies: [],
+    });
+    state = await store.write(state);
+    const client = new FakeConnectRestClient();
+    client.on('DELETE', '/ssot/activation-targets/target-1', () => {
+      throw Object.assign(new Error('private-provider-details'), { errorCode: 'DEPENDENCY_EXISTS', statusCode: 400 });
+    });
+    client.on('GET', '/ssot/activation-targets/target-1', () => ({ id: 'target-1', status: 'ACTIVE' }));
+    const options = {
+      graph: DependencyGraph.build(manifest),
+      state,
+      store,
+      ctx: { client },
+      protectedKeys: new Set<string>(),
+      deletionPolling: { attempts: 1 },
+    };
+    const first = await new DestroyExecutor(options).run();
+    expect(first.failure?.error.message).to.include('DEPENDENCY_EXISTS (HTTP 400)');
+    expect(first.failure?.error.message).not.to.include('private-provider-details');
+    expect(first.pending?.[0].lastFailure).to.deep.equal({
+      code: 'DEPENDENCY_EXISTS',
+      statusCode: 400,
+      timeoutMs: undefined,
+    });
+    state = await store.read(fingerprint);
+    expect(state.resources[0].deletionFailure).to.deep.equal({ code: 'DEPENDENCY_EXISTS', statusCode: 400 });
+    const second = await new DestroyExecutor({ ...options, state, reconcileOnly: true }).run();
+    expect(second.failure?.error.message).to.include('DEPENDENCY_EXISTS (HTTP 400)');
+    expect(client.calls.filter((request) => request.method === 'DELETE')).to.have.length(1);
+  });
+
+  it('normal destroy reconciles an acknowledged policy cascade and continues without repeating its DELETE', async () => {
+    const store = new StateStore(new StatePaths(directory, 'test-org', 'default'));
+    let state = await store.init(fingerprint);
+    state.resources = [
+      {
+        kind: 'resource',
+        type: 'AccessPolicy',
+        name: 'policy',
+        id: 'policy',
+        dependencies: [],
+        deletionPending: 'acknowledged',
+        deletionCascade: {
+          parentKey: 'AccessPolicy.policy',
+          parentId: 'policy',
+          scopeHash: 'sha256:test',
+          rules: [
+            {
+              id: 'policy::rule',
+              name: 'rule',
+              managedKey: 'AccessPolicyRule.rule',
+              protected: false,
+              fingerprint: 'sha256:test',
+            },
+          ],
+        },
+      },
+      {
+        kind: 'resource',
+        type: 'AccessPolicyRule',
+        name: 'rule',
+        id: 'policy::rule',
+        dependencies: ['AccessPolicy.policy'],
+      },
+      { kind: 'resource', type: 'Connection', name: 'connection', id: 'connection', dependencies: [] },
+    ];
+    state = await store.write(state);
+    const graph = DependencyGraph.build({
+      useCase: 'test',
+      dataSpace: 'default',
+      blocks: [
+        { type: 'AccessPolicy', name: 'policy', properties: {} },
+        { type: 'AccessPolicyRule', name: 'rule', properties: {}, dependsOn: ['AccessPolicy.policy'] },
+        { type: 'Connection', name: 'connection', properties: {} },
+      ],
+    });
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-governance/access-policies/policy', () => {
+      throw Object.assign(new Error('Missing policy'), { errorCode: 'RESOURCE_NOT_FOUND' });
+    });
+    client.on('GET', '/ssot/data-governance/access-policies', () => ({ records: [], totalSize: 0 }));
+    client.on('GET', '/ssot/data-governance/access-policies/policy/rules/rule', () => {
+      throw Object.assign(new Error('AccessPolicy rule policy.rule not found'), { errorCode: 'RESOURCE_NOT_FOUND' });
+    });
+    client.on('DELETE', '/ssot/connections/connection', () => ({}));
+    const result = await new DestroyExecutor({
+      graph,
+      state,
+      store,
+      ctx: { client },
+      protectedKeys: new Set(),
+      approveCascades: true,
+      deletionPolling: { attempts: 1 },
+    }).run();
+    expect(result.failure).to.be.undefined;
+    expect((await store.read(fingerprint)).resources).to.have.length(0);
+    expect(client.calls.filter((request) => request.method === 'DELETE').map((request) => request.path)).to.deep.equal([
+      '/ssot/connections/connection',
+    ]);
+  });
   it('waits for an asynchronously deleting ruleset without repeating DELETE', async () => {
     const store = new StateStore(new StatePaths(directory, 'test-org', 'default'));
     const state = await store.init(fingerprint);

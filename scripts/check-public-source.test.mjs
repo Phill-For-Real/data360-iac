@@ -41,6 +41,37 @@ test('blocks a sensitive staged value masked by a clean working file', (t) => {
   assert.match(result.stderr, /index.*org URL/);
   assert.doesNotMatch(result.stderr, /private-tenant/);
 });
+test('allows only explicit synthetic Lightning and sandbox hostnames in test fixtures', (t) => {
+  const { write, git, scan } = repository(t);
+  const urls = [
+    'https://' + ['example', 'lightning', 'force', 'com'].join('.'),
+    'https://' + ['example--dev', 'sandbox', 'my', 'salesforce', 'com'].join('.'),
+    'https://' + ['example--dev', 'sandbox', 'lightning', 'force', 'com'].join('.'),
+  ];
+  write('test/fixture.json', JSON.stringify(urls));
+  git('add', 'test/fixture.json');
+  git('commit', '-qm', 'Synthetic org URL fixtures');
+  assert.equal(scan('--history').status, 0);
+  write('config.json', JSON.stringify(urls));
+  assert.equal(scan().status, 1);
+  write('config.json', '{}');
+  write('test/fixture.json', 'https://' + ['example--private', 'sandbox', 'my', 'salesforce', 'com'].join('.'));
+  assert.equal(scan().status, 1);
+});
+test('checks every hostname when synthetic and private URLs appear together', (t) => {
+  const { write, scan } = repository(t);
+  write(
+    'test/fixture.json',
+    'https://' +
+      ['example', 'lightning', 'force', 'com'].join('.') +
+      ' https://' +
+      ['private-tenant', 'lightning', 'force', 'com'].join('.')
+  );
+  const result = scan();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /org URL/);
+  assert.doesNotMatch(result.stderr, /private-tenant/);
+});
 test('blocks tracked local data even when an ignore rule matches', (t) => {
   const { write, git, scan } = repository(t);
   write('.claude/settings.local.json', '{}');

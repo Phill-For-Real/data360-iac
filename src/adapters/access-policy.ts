@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 import { RestAdapterBase } from './rest-adapter-base.js';
-import { AdapterReadResult } from './types.js';
+import { AdapterContext, AdapterReadResult, DeletionObservation } from './types.js';
+import { collectionPath } from './real-paths.js';
 
 /**
  * A named container for field-level masking/access rules, `/ssot/data-governance/access-policies`
@@ -46,5 +47,72 @@ export class AccessPolicyAdapter extends RestAdapterBase {
         properties: item,
       }),
     });
+  }
+
+  // eslint-disable-next-line complexity -- fail closed for member errors and complete, scoped pagination evidence.
+  public async observeDeletion(ctx: AdapterContext, id: string): Promise<DeletionObservation> {
+    try {
+      const live = await this.read(ctx, id);
+      if (live?.properties.name === id) {
+        const status = live.properties.status;
+        return typeof status === 'string'
+          ? { outcome: status.toUpperCase().includes('DELET') ? 'deleting' : 'present', status }
+          : { outcome: 'present' };
+      }
+    } catch (error) {
+      const response = error as { statusCode?: number; status?: number; errorCode?: string; name?: string };
+      const status = response?.statusCode ?? response?.status;
+      if (status === 404) return { outcome: 'absent' };
+      if (status !== undefined) return { outcome: 'unknown' };
+      if (!['RESOURCE_NOT_FOUND', 'NOT_FOUND', 'ITEM_NOT_FOUND'].includes(response?.errorCode ?? response?.name ?? ''))
+        return { outcome: 'unknown' };
+    }
+    // SDK errors can omit HTTP status. Prove absence using the complete policy
+    // collection instead of guessing from an error message or repeating DELETE.
+    const pages = new Set<string>();
+    const names = new Set<string>();
+    let total: number | undefined;
+    let path: string | undefined = collectionPath(this.resourcePlural);
+    try {
+      while (path) {
+        if (
+          pages.has(path) ||
+          pages.size >= 50 ||
+          !/^\/(?:services\/data\/v\d+\.\d+\/)?ssot\/data-governance\/access-policies(?:\?|$)/.test(path)
+        )
+          return { outcome: 'unknown' };
+        pages.add(path);
+        // eslint-disable-next-line no-await-in-loop -- each page supplies the next read-only request URL.
+        const response: Record<string, unknown> = await ctx.client.request({ method: 'GET', path });
+        if (!Array.isArray(response.records)) return { outcome: 'unknown' };
+        for (const record of response.records as unknown[]) {
+          if (
+            !record ||
+            typeof record !== 'object' ||
+            !('name' in record) ||
+            typeof record.name !== 'string' ||
+            names.has(record.name)
+          )
+            return { outcome: 'unknown' };
+          if (record.name === id) return { outcome: 'present' };
+          names.add(record.name);
+        }
+        if (response.totalSize !== undefined) {
+          if (
+            typeof response.totalSize !== 'number' ||
+            !Number.isInteger(response.totalSize) ||
+            (total !== undefined && total !== response.totalSize)
+          )
+            return { outcome: 'unknown' };
+          total = response.totalSize;
+        }
+        if (response.nextPageUrl !== undefined && typeof response.nextPageUrl !== 'string')
+          return { outcome: 'unknown' };
+        path = response.nextPageUrl;
+      }
+      return total === undefined || total === names.size ? { outcome: 'absent' } : { outcome: 'unknown' };
+    } catch {
+      return { outcome: 'unknown' };
+    }
   }
 }

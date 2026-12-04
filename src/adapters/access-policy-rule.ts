@@ -13,7 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { AdapterContext, AdapterReadResult, FieldClassification, ResourceAdapter } from './types.js';
+import {
+  AdapterContext,
+  AdapterReadResult,
+  DeletionObservation,
+  FieldClassification,
+  ResourceAdapter,
+} from './types.js';
+import { AccessPolicyAdapter } from './access-policy.js';
 import { safePutProperties } from './configuration.js';
 import { memberPath } from './real-paths.js';
 
@@ -114,10 +121,54 @@ export class AccessPolicyRuleAdapter implements ResourceAdapter {
    * reference, it can't already exist live under a name this plan doesn't know yet.
    */
   public async lookup(ctx: AdapterContext, lookupKey: Record<string, unknown>): Promise<AdapterReadResult> {
-    const policyName = lookupKey.policyName as string | undefined;
-    const name = lookupKey.name as string | undefined;
-    if (!policyName || !name || policyName.includes('${')) return undefined;
-    return this.read(ctx, encodeId(policyName, name));
+    const policyName = lookupKey.policyName;
+    const name = lookupKey.name;
+    if (typeof policyName !== 'string' || typeof name !== 'string' || !policyName || !name || policyName.includes('${'))
+      return undefined;
+    try {
+      return await this.read(ctx, encodeId(policyName, name));
+    } catch (error) {
+      const response = error as
+        | { statusCode?: number; status?: number; name?: string; errorCode?: string; message?: string }
+        | undefined;
+      const status = response?.statusCode ?? response?.status;
+      // The real member GET reports absence as RESOURCE_NOT_FOUND, not an empty
+      // result. Scope it to both identities; permission/transport errors still
+      // stop the pre-create check, and tracked-resource reads remain unchanged.
+      if (
+        (status === undefined || status === 404) &&
+        (response?.errorCode ?? response?.name) === 'RESOURCE_NOT_FOUND' &&
+        response?.message?.trim() === `AccessPolicy rule ${policyName}.${name} not found`
+      )
+        return undefined;
+      throw error;
+    }
+  }
+
+  public async observeDeletion(ctx: AdapterContext, id: string): Promise<DeletionObservation> {
+    const { policyName, ruleName } = decodeId(id);
+    try {
+      const live = await this.read(ctx, id);
+      return live?.id === id ? { outcome: 'present' } : { outcome: 'unknown' };
+    } catch (error) {
+      const response = error as {
+        statusCode?: number;
+        status?: number;
+        errorCode?: string;
+        name?: string;
+        message?: string;
+      };
+      const status = response?.statusCode ?? response?.status;
+      if (status === 404) return { outcome: 'absent' };
+      if (status !== undefined || (response?.errorCode ?? response?.name) !== 'RESOURCE_NOT_FOUND')
+        return { outcome: 'unknown' };
+      if (response.message?.trim() === `AccessPolicy rule ${policyName}.${ruleName} not found`)
+        return { outcome: 'absent' };
+      // A deleted parent can make the scoped rule endpoint report parent absence.
+      // Require independent parent absence proof before releasing child tracking.
+      const parent = await new AccessPolicyAdapter().observeDeletion(ctx, policyName);
+      return parent.outcome === 'absent' ? { outcome: 'absent' } : { outcome: 'unknown' };
+    }
   }
 
   // eslint-disable-next-line class-methods-use-this -- interface methods; this adapter is stateless, routing is pure functions above.

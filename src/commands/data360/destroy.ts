@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 import { readFile, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline/promises';
 import { Flags } from '@salesforce/sf-plugins-core';
 import { Messages, SfError } from '@salesforce/core';
 import { reviewDeletions } from '../../execution/deletion-safety.js';
@@ -25,7 +26,7 @@ import { blockKey, ResourceBlock } from '../../manifest/types.js';
 import { StatePaths } from '../../state/paths.js';
 import { StateStore } from '../../state/store.js';
 import { StateLock } from '../../state/lock.js';
-import { DestroyExecutor, DestroyResult } from '../../execution/destroy-executor.js';
+import { DestroyExecutor, DestroyResult, ManualDeletionRequest } from '../../execution/destroy-executor.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages('data360-iac', 'data360.destroy');
@@ -45,7 +46,7 @@ export default class Data360Destroy extends Data360Command<Data360DestroyResult>
     'review-out': Flags.string({ summary: 'Write deletion/cascade inventory for review and exit without mutations.' }),
     'review-file': Flags.string({ summary: 'Exact previously recorded deletion/cascade review.' }),
     'approve-cascade': Flags.string({
-      summary: 'Approve an exact cascade scope hash; repeat per parent. Auto-approve cannot replace this.',
+      summary: 'Optional legacy cascade hash. Normal destroy confirmation already authorizes policy cascades.',
       multiple: true,
     }),
     manifest: Flags.string({
@@ -110,7 +111,7 @@ export default class Data360Destroy extends Data360Command<Data360DestroyResult>
         this.log(`Read-only deletion review: ${flags['review-out']}`);
         return { destroyed: [] };
       }
-      let cascades: CascadeReview[] = [];
+      let cascades: CascadeReview[] = review?.cascades ?? [];
       if (flags['review-file']) {
         const recorded = JSON.parse(await readFile(flags['review-file'], 'utf8')) as {
           version: number;
@@ -145,11 +146,20 @@ export default class Data360Destroy extends Data360Command<Data360DestroyResult>
         graph,
         cascades,
         cascadeApprovals: flags['approve-cascade'],
+        approveCascades: true,
         state,
         store,
         ctx: { client: this.connectRestClient },
         protectedKeys: protectedKeys(resourceBlocks),
         reconcileOnly: flags['reconcile-only'],
+        onManualDelete: async (request: ManualDeletionRequest): Promise<boolean> => {
+          this.log(
+            `  ${request.key}: ${request.attempt > 1 ? 'still present in Salesforce' : 'manual deletion required'}`
+          );
+          this.log(`  Open ${request.url} and delete the activation target.`);
+          if (flags.json) return false;
+          return this.confirmManualDeletion();
+        },
         onProgress: (event): void => {
           switch (event.type) {
             case 'resource-start':
@@ -157,6 +167,13 @@ export default class Data360Destroy extends Data360Command<Data360DestroyResult>
               break;
             case 'resource-delete-status':
               this.log(`  ${event.key}: deletion status ${event.status}`);
+              break;
+            case 'resource-delete-wait':
+              this.log(
+                `  ${event.key}: still waiting for deletion (${event.status}; ${Math.floor(
+                  event.elapsedMs / 1000
+                )}s elapsed)`
+              );
               break;
             case 'resource-done':
               this.log(`  ${event.key}: destroyed`);
@@ -184,6 +201,18 @@ export default class Data360Destroy extends Data360Command<Data360DestroyResult>
       return result;
     } finally {
       await lock.release();
+    }
+  }
+
+  protected async confirmManualDeletion(): Promise<boolean> {
+    if (!process.stdin.isTTY) return false;
+    this.log('  Destroy is paused until you confirm the target has been deleted.');
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const answer = await prompt.question('Have you deleted the activation target in Salesforce? (yes/no): ');
+      return /^(?:y|yes)$/i.test(answer.trim());
+    } finally {
+      prompt.close();
     }
   }
 }

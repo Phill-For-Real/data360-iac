@@ -16,14 +16,21 @@
 /** Verified dependency-rejection responses establish that this DELETE was rejected, not
  * committed with a lost response. Transport errors and ambiguous statuses never qualify. */
 export function isRejectedDependencyDelete(error: unknown): boolean {
-  const value = error as { errorCode?: string; statusCode?: number; status?: number; message?: string } | undefined;
+  const value = error as
+    | { errorCode?: string; name?: string; statusCode?: number; status?: number; message?: string }
+    | undefined;
   const status = value?.statusCode ?? value?.status;
-  if (status !== undefined) return status === 400 && value?.errorCode === 'DEPENDENCY_EXISTS';
+  const code = value?.errorCode ?? value?.name;
+  if (status !== undefined) return status === 400 && code === 'DEPENDENCY_EXISTS';
   const message = value?.message ?? '';
   return (
     /^Message: DEPENDENCY_EXISTS\nHTTP response code: 400(?:\n|$)/.test(message) ||
     /^DEPENDENCY_EXISTS: Data Lake Object [^\n]+ is referenced elsewhere in Salesforce\. Remove the usage and try again\.$/.test(
       message
-    )
+    ) ||
+    (code === 'DEPENDENCY_EXISTS' &&
+      /^Data Lake Object [^\n]+ is referenced elsewhere in Salesforce\. Remove the usage and try again\.$/.test(
+        message
+      ))
   );
 }

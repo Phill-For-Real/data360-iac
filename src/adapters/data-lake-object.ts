@@ -16,7 +16,7 @@
 import { isRejectedDependencyDelete } from '../retry/deletion-contract.js';
 import { retryWithBackoff } from '../retry/backoff.js';
 import { RestAdapterBase } from './rest-adapter-base.js';
-import { AdapterContext } from './types.js';
+import { AdapterContext, AdapterReadResult, DeletionObservation } from './types.js';
 import { memberPath } from './real-paths.js';
 
 /**
@@ -35,11 +35,15 @@ import { memberPath } from './real-paths.js';
  * retried).
  */
 export class DataLakeObjectAdapter extends RestAdapterBase {
+  public readonly setLikePaths = ['dataLakeFieldInputRepresentations', 'dataspaceInfo'];
   public constructor() {
     super({
       type: 'DataLakeObject',
       resourcePlural: 'data-lake-objects',
       listResponseKey: 'dataLakeObjects',
+      matchesLookupKey: (item, key) =>
+        (typeof key.name === 'string' && (item.name === key.name || item.name === `${key.name}__dll`)) ||
+        (typeof key.apiName === 'string' && item.name === key.apiName),
       fieldClassification: {
         name: 'replace',
         category: 'replace',
@@ -50,6 +54,22 @@ export class DataLakeObjectAdapter extends RestAdapterBase {
         label: 'update',
       },
     });
+  }
+
+  public async read(ctx: AdapterContext, id: string): Promise<AdapterReadResult> {
+    const response = await ctx.client.request<Record<string, unknown>>({
+      method: 'GET',
+      path: memberPath(this.resourcePlural, id),
+    });
+    // The real member endpoint retains the collection wrapper. Never turn that
+    // wrapper, an ambiguous response, or a different resource into a tracked identity.
+    const items = response.dataLakeObjects;
+    if (Array.isArray(items) && items.length === 0) return undefined;
+    if (Array.isArray(items) && items.length !== 1) throw new Error('Ambiguous DataLakeObject member response.');
+    const item = (Array.isArray(items) ? items[0] : response) as Record<string, unknown>;
+    if (typeof item?.id !== 'string' || typeof item.name !== 'string' || (item.id !== id && item.name !== id))
+      throw new Error('DataLakeObject member identity does not match the requested resource.');
+    return this.toReadResult(item);
   }
 
   public async delete(ctx: AdapterContext, id: string): Promise<void> {
@@ -63,5 +83,28 @@ export class DataLakeObjectAdapter extends RestAdapterBase {
       { initialDelayMs: 2_000, maxDelayMs: 10_000, factor: 2, maxAttempts: 5 },
       isRejectedDependencyDelete
     );
+  }
+
+  public async observeDeletion(ctx: AdapterContext, id: string): Promise<DeletionObservation> {
+    try {
+      const live = await this.read(ctx, id);
+      // read() returns undefined only for an explicitly empty member wrapper.
+      if (!live) return { outcome: 'absent' };
+      const status = live.properties.status;
+      return typeof status === 'string'
+        ? { outcome: status.toUpperCase().includes('DELET') ? 'deleting' : 'present', status }
+        : { outcome: 'present' };
+    } catch (error) {
+      const response = error as
+        | { statusCode?: number; status?: number; errorCode?: string; name?: string; message?: string }
+        | undefined;
+      const status = response?.statusCode ?? response?.status;
+      if (status === 404) return { outcome: 'absent' };
+      if (status !== undefined) return { outcome: 'unknown' };
+      return (response?.errorCode ?? response?.name) === 'INVALID_INPUT' &&
+        response?.message === `A data lake object instance with Id: ${id} does not exists.`
+        ? { outcome: 'absent' }
+        : { outcome: 'unknown' };
+    }
   }
 }

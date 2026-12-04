@@ -78,6 +78,48 @@ describe('DataLakeObjectAdapter', () => {
     expect('waitForCompletion' in adapter).to.equal(false);
   });
 
+  for (const mode of ['member', 'empty', 'ambiguous', 'wrong-id', 'missing-id']) {
+    it(`reads the real dataLakeObjects member wrapper safely: ${mode}`, async () => {
+      const client = new FakeConnectRestClient();
+      const item = { id: 'dlo-1', name: 'audit__dll', category: 'Other' };
+      client.on('GET', '/ssot/data-lake-objects/dlo-1', () => ({
+        dataLakeObjects:
+          mode === 'empty'
+            ? []
+            : mode === 'ambiguous'
+            ? [item, { ...item, id: 'dlo-2' }]
+            : mode === 'wrong-id'
+            ? [{ ...item, id: 'dlo-2' }]
+            : mode === 'missing-id'
+            ? [{ name: item.name }]
+            : [item],
+      }));
+      const adapter = new DataLakeObjectAdapter();
+      if (mode === 'member') {
+        const result = await adapter.read({ client }, 'dlo-1');
+        expect(result?.id).to.equal('dlo-1');
+        expect(result?.apiName).to.equal('audit__dll');
+        expect(result?.properties).not.to.have.property('dataLakeObjects');
+      } else if (mode === 'empty') expect(await adapter.read({ client }, 'dlo-1')).to.be.undefined;
+      else {
+        let failure: unknown;
+        try {
+          await adapter.read({ client }, 'dlo-1');
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure).to.be.instanceOf(Error);
+      }
+      expect(client.calls.every((request) => request.method === 'GET')).to.equal(true);
+    });
+  }
+
+  it('finds a standalone DLO by its submitted name after Salesforce appends __dll', async () => {
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-lake-objects', () => ({ dataLakeObjects: [{ id: 'dlo-1', name: 'audit__dll' }] }));
+    expect((await new DataLakeObjectAdapter().lookup({ client }, { name: 'audit' }))?.id).to.equal('dlo-1');
+  });
+
   it('delete() retries on the DataTransform-teardown race ("referenced elsewhere in Salesforce") and succeeds once it clears', async () => {
     const client = new FakeConnectRestClient();
     const adapter = new DataLakeObjectAdapter();
@@ -120,5 +162,42 @@ describe('DataLakeObjectAdapter', () => {
     expect(adapter.fieldClassification.name).to.equal('replace');
     expect(adapter.fieldClassification.category).to.equal('replace');
     expect(adapter.fieldClassification.dataspaceInfo).to.equal('replace');
+  });
+
+  for (const [name, error, outcome] of [
+    [
+      'SDK absence',
+      { name: 'INVALID_INPUT', message: 'A data lake object instance with Id: dlo-1 does not exists.' },
+      'absent',
+    ],
+    [
+      'other identity',
+      { name: 'INVALID_INPUT', message: 'A data lake object instance with Id: other does not exists.' },
+      'unknown',
+    ],
+    [
+      'permission denial',
+      {
+        statusCode: 403,
+        name: 'INVALID_INPUT',
+        message: 'A data lake object instance with Id: dlo-1 does not exists.',
+      },
+      'unknown',
+    ],
+    ['HTTP absence', { statusCode: 404 }, 'absent'],
+  ] as const) {
+    it(`classifies deletion evidence for ${name}`, async () => {
+      const client = new FakeConnectRestClient();
+      client.on('GET', '/ssot/data-lake-objects/dlo-1', () => {
+        throw Object.assign(new Error(), error);
+      });
+      expect(await new DataLakeObjectAdapter().observeDeletion({ client }, 'dlo-1')).to.deep.equal({ outcome });
+    });
+  }
+
+  it('accepts an empty member wrapper as deletion evidence', async () => {
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-lake-objects/dlo-1', () => ({ dataLakeObjects: [] }));
+    expect(await new DataLakeObjectAdapter().observeDeletion({ client }, 'dlo-1')).to.deep.equal({ outcome: 'absent' });
   });
 });

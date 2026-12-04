@@ -86,6 +86,53 @@ describe('AccessPolicyRuleAdapter', () => {
     expect(result?.id).to.equal('RestrictSensitiveFields::Mask_SSN');
   });
 
+  for (const mode of ['absent', 'http-404', 'wrong-policy', 'wrong-rule', 'wrong-code', 'permission', 'untyped']) {
+    it(`handles only exact policy-rule lookup absence: ${mode}`, async () => {
+      const client = new FakeConnectRestClient();
+      const path = '/ssot/data-governance/access-policies/RestrictSensitiveFields/rules/Mask_SSN';
+      const error = Object.assign(
+        new Error(
+          `AccessPolicy rule ${mode === 'wrong-policy' ? 'OtherPolicy' : 'RestrictSensitiveFields'}.${
+            mode === 'wrong-rule' ? 'OtherRule' : 'Mask_SSN'
+          } not found`
+        ),
+        mode === 'untyped'
+          ? {}
+          : {
+              name: mode === 'wrong-code' ? 'UNKNOWN_ERROR' : 'RESOURCE_NOT_FOUND',
+              ...(mode === 'http-404' ? { statusCode: 404 } : {}),
+              ...(mode === 'permission' ? { statusCode: 403 } : {}),
+            }
+      );
+      client.on('GET', path, () => {
+        throw error;
+      });
+      const adapter = new AccessPolicyRuleAdapter();
+      if (mode === 'absent' || mode === 'http-404') {
+        expect(await adapter.lookup({ client }, { policyName: 'RestrictSensitiveFields', name: 'Mask_SSN' })).to.be
+          .undefined;
+        // The same provider error from an identified resource read must still be
+        // surfaced to planning/recovery, rather than silently losing tracking.
+        let readFailure: unknown;
+        try {
+          await adapter.read({ client }, 'RestrictSensitiveFields::Mask_SSN');
+        } catch (caught) {
+          readFailure = caught;
+        }
+        expect(readFailure).to.equal(error);
+      } else {
+        let failure: unknown;
+        try {
+          await adapter.lookup({ client }, { policyName: 'RestrictSensitiveFields', name: 'Mask_SSN' });
+        } catch (caught) {
+          failure = caught;
+        }
+        expect(failure).to.equal(error);
+      }
+      expect(client.calls.every((request) => request.method === 'GET')).to.equal(true);
+    });
+  }
+
   it('delete() rejects unsupported standalone deletion without any request', async () => {
     const client = new FakeConnectRestClient();
     const adapter = new AccessPolicyRuleAdapter();
@@ -100,6 +147,18 @@ describe('AccessPolicyRuleAdapter', () => {
     expect(rejected).to.equal(true);
 
     expect(client.calls).to.have.lengthOf(0);
+  });
+
+  it('confirms a cascaded rule is absent from its exact provider error without an HTTP status', async () => {
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-governance/access-policies/policy/rules/rule', () => {
+      throw Object.assign(new Error('AccessPolicy rule policy.rule not found'), { errorCode: 'RESOURCE_NOT_FOUND' });
+    });
+    expect((await new AccessPolicyRuleAdapter().observeDeletion({ client }, 'policy::rule')).outcome).to.equal(
+      'absent'
+    );
+    expect(client.calls).to.have.length(1);
+    expect(client.calls[0].method).to.equal('GET');
   });
 
   it('classifies name/category/resourceScopeType as replace, the rest as update', () => {

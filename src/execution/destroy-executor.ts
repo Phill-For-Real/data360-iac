@@ -15,7 +15,7 @@
  */
 import { OperationJournal, JournalClient, journalFor } from '../state/journal.js';
 import { CascadeReview } from '../plan/types.js';
-import { RequestTimeoutError } from '../connect-rest/client.js';
+import { operationFailure } from '../state/operation-failure.js';
 import { AdapterContext, DeletionObservation } from '../adapters/types.js';
 import { getAdapter } from '../adapters/registry.js';
 import { DependencyGraph } from '../graph/dependency-graph.js';
@@ -35,9 +35,15 @@ export class UnsupportedDeleteError extends Error {
 }
 export class UncertainDeleteError extends Error {
   public readonly code = 'UNCERTAIN_DELETE';
-  public constructor(public readonly key: string) {
+  public constructor(public readonly key: string, failure?: DeletionFailure, manualDeletionUrl?: string) {
+    const detail = failure
+      ? ` Last DELETE failure: ${failure.code}${failure.statusCode ? ` (HTTP ${failure.statusCode})` : ''}.`
+      : '';
     super(
-      `Deletion of ${key} is unresolved. State retained; inspect with destroy --reconcile-only. No DELETE will be replayed.`
+      `Deletion of ${key} is unresolved.${detail} State retained; inspect with destroy --reconcile-only. No DELETE will be replayed.` +
+        (manualDeletionUrl
+          ? ` Delete the activation target manually in Salesforce: ${manualDeletionUrl}\nThen run destroy --reconcile-only and rerun destroy to continue.`
+          : '')
     );
     this.name = 'UNCERTAIN_DELETE';
   }
@@ -51,6 +57,19 @@ export class DeleteInProgressError extends Error {
     this.name = 'DELETE_IN_PROGRESS';
   }
 }
+export class ManualDeletionRequiredError extends Error {
+  public readonly code = 'MANUAL_DELETE_REQUIRED';
+  public constructor(key: string, url?: string) {
+    super(
+      `Manual deletion of ${key} was not confirmed. State retained.` +
+        (url
+          ? ` Delete the activation target in Salesforce: ${url}\nThen rerun destroy to continue.`
+          : ' The target org record URL is unavailable.')
+    );
+    this.name = 'MANUAL_DELETE_REQUIRED';
+  }
+}
+export type ManualDeletionRequest = { key: string; id: string; url: string; attempt: number };
 export type DeletionPolling = {
   attempts?: number;
   intervalMs?: number;
@@ -62,6 +81,7 @@ export type DestroyProgressEvent =
   | { type: 'resource-start'; key: string }
   | { type: 'resource-done'; key: string }
   | { type: 'resource-delete-status'; key: string; status: string }
+  | { type: 'resource-delete-wait'; key: string; status: string; elapsedMs: number }
   | { type: 'resource-failed'; key: string; error: Error };
 export type DestroyExecutorOptions = {
   graph: DependencyGraph;
@@ -72,11 +92,14 @@ export type DestroyExecutorOptions = {
   journalLockHeld?: boolean;
   cascades?: CascadeReview[];
   cascadeApprovals?: string[];
+  /** The destroy command's normal confirmation also authorizes policy cascades. */
+  approveCascades?: boolean;
   deletionKeys?: Set<string>;
   concurrency?: number;
   reconcileOnly?: boolean;
   deletionPolling?: DeletionPolling;
   onProgress?: (event: DestroyProgressEvent) => void;
+  onManualDelete?: (request: ManualDeletionRequest) => Promise<boolean>;
 };
 export type DestroyResult = {
   destroyed: string[];
@@ -93,9 +116,11 @@ export type DestroyResult = {
 export class DestroyExecutor {
   private state: StateFile;
   private readonly journal: OperationJournal;
+  private cascades: CascadeReview[];
   private readonly observations = new Map<string, DeletionObservation>();
   public constructor(private readonly options: DestroyExecutorOptions) {
     this.state = options.state;
+    this.cascades = options.cascades ?? [];
     this.journal = journalFor(options.store.paths, options.state);
   }
   public async run(): Promise<DestroyResult> {
@@ -135,13 +160,14 @@ export class DestroyExecutor {
     }
     if (!reconcileOnly) {
       try {
-        await checkDeletionReview(
+        this.cascades = await checkDeletionReview(
           this.state,
           new Set(keys),
           this.options.ctx,
-          this.options.cascades,
+          this.cascades,
           this.options.cascadeApprovals,
-          protectedKeys
+          protectedKeys,
+          this.options.approveCascades
         );
         // Legacy pending deletes are reconciled below; journals for other writes must pause destroy.
         const pending = await this.journal.pending();
@@ -156,7 +182,7 @@ export class DestroyExecutor {
       const key = `${entry.type}.${entry.name}`;
       try {
         // eslint-disable-next-line no-await-in-loop -- read-only reconciliation is scoped and sequential.
-        if (!(await this.confirmAbsent(entry))) return this.uncertain(key, destroyed);
+        if (!(await this.confirmPendingDeletion(entry, key))) return this.uncertain(key, destroyed);
         // eslint-disable-next-line no-await-in-loop -- atomic state repair after authoritative absence.
         await this.commitRemoval(key);
         destroyed.push(key);
@@ -183,16 +209,26 @@ export class DestroyExecutor {
     }
     return { destroyed, pending: this.pending() };
   }
+  private async confirmPendingDeletion(entry: StateResourceEntry, key: string): Promise<boolean> {
+    if (entry.type === 'ActivationTarget' && this.options.onManualDelete && !this.options.reconcileOnly)
+      return this.manualDeleteAndConfirm(entry, key);
+    return this.confirmAbsent(entry);
+  }
+
   private async deleteAndConfirm(entry: StateResourceEntry, key: string): Promise<boolean> {
+    if (entry.type === 'ActivationTarget' && this.options.onManualDelete)
+      return this.manualDeleteAndConfirm(entry, key);
     if (entry.type === 'AccessPolicy') {
-      await checkDeletionReview(
+      const current = await checkDeletionReview(
         this.state,
         new Set([key]),
         this.options.ctx,
-        this.options.cascades,
+        this.cascades,
         this.options.cascadeApprovals,
-        this.options.protectedKeys
+        this.options.protectedKeys,
+        this.options.approveCascades
       );
+      this.cascades = [...this.cascades.filter((cascade) => cascade.parentKey !== key), ...current];
     }
     await this.checkpoint(key, 'dispatching');
     let acknowledged = false;
@@ -201,7 +237,7 @@ export class DestroyExecutor {
         key,
         type: entry.type,
         intent: entry.lastAppliedIntent ?? {},
-        planId: JSON.stringify(this.options.cascades ?? []),
+        planId: JSON.stringify(this.cascades),
         operation: 'delete',
         remoteId: entry.id,
       });
@@ -223,47 +259,39 @@ export class DestroyExecutor {
       : this.confirmAbsent(entry);
   }
 
-  // eslint-disable-next-line complexity -- keep distinct safety outcomes and adapter contracts explicit.
+  private async manualDeleteAndConfirm(entry: StateResourceEntry, key: string): Promise<boolean> {
+    await this.checkpoint(key, 'dispatching');
+    const observation = await this.observeDeletion(entry);
+    this.observations.set(key, observation);
+    if (observation.outcome === 'absent') return true;
+    const confirm = this.options.onManualDelete;
+    const url = this.activationTargetUrl(entry);
+    if (!confirm || !url || !entry.id) throw new ManualDeletionRequiredError(key, url);
+    for (let attempt = 1; ; attempt++) {
+      // eslint-disable-next-line no-await-in-loop -- wait for the user; no mutation or timer runs during confirmation.
+      if (!(await confirm({ key, id: entry.id, url, attempt }))) throw new ManualDeletionRequiredError(key, url);
+      // eslint-disable-next-line no-await-in-loop -- confirm remote absence before releasing state or deleting dependencies.
+      if (await this.confirmAbsent(entry)) return true;
+      if (this.observations.get(key)?.outcome !== 'present') return false;
+    }
+  }
+
+  private activationTargetUrl(entry: StateResourceEntry): string | undefined {
+    if (entry.type !== 'ActivationTarget' || !entry.id) return undefined;
+    try {
+      const url = new URL(this.state.orgFingerprint.instanceUrl);
+      url.hostname = url.hostname.replace(/\.my\.salesforce\.com$/, '.lightning.force.com');
+      url.pathname = `/lightning/r/ActivationTarget/${encodeURIComponent(entry.id)}/view`;
+      url.search = '';
+      url.hash = '';
+      return url.toString();
+    } catch {
+      return undefined;
+    }
+  }
+
   private async recordFailure(key: string, error: unknown): Promise<void> {
-    const value = error as
-      | {
-          name?: string;
-          errorCode?: string;
-          statusCode?: number;
-          status?: number;
-          message?: string;
-          timeoutMs?: number;
-        }
-      | undefined;
-    const status = value?.statusCode ?? value?.status;
-    const message = value?.message ?? '';
-    const timeout =
-      value?.timeoutMs ??
-      (error instanceof RequestTimeoutError ? error.timeoutMs : /^Request timed out after (\d+)ms$/.exec(message)?.[1]);
-    const providerCodes = [
-      'INVALID_INPUT',
-      'BAD_REQUEST',
-      'DEPENDENCY_EXISTS',
-      'INVALID_SESSION_ID',
-      'INSUFFICIENT_ACCESS',
-      'ITEM_NOT_FOUND',
-      'NOT_FOUND',
-      'RESOURCE_NOT_FOUND',
-      'UNKNOWN_EXCEPTION',
-      'INTERNAL_ERROR',
-    ];
-    const provider = value?.errorCode ?? value?.name;
-    const failure: DeletionFailure = {
-      code:
-        timeout !== undefined
-          ? 'REQUEST_TIMEOUT'
-          : provider && providerCodes.includes(provider)
-          ? provider
-          : 'UNKNOWN_ERROR',
-      statusCode:
-        typeof status === 'number' && Number.isInteger(status) && status >= 100 && status < 600 ? status : undefined,
-      timeoutMs: timeout !== undefined ? Number(timeout) : undefined,
-    };
+    const failure = operationFailure(error);
     const resources = this.state.resources.map((entry) =>
       `${entry.type}.${entry.name}` === key ? { ...entry, deletionFailure: failure } : entry
     );
@@ -274,25 +302,56 @@ export class DestroyExecutor {
     const key = `${entry.type}.${entry.name}`;
     const policy = this.options.deletionPolling ?? {};
     const now = policy.now ?? Date.now;
-    const deadline = now() + (policy.timeoutMs ?? 30_000);
-    const attempts = policy.attempts ?? 15;
+    const started = now();
+    let lastReport = started;
+    let deleting = false;
     const sleep =
       policy.sleep ?? ((ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    for (let attempt = 0; ; attempt++) {
       // eslint-disable-next-line no-await-in-loop -- bounded read-only polling, never replay DELETE.
       const observation = await this.observeDeletion(entry);
-      const display = observation.status ?? observation.outcome;
-      const previous = this.observations.get(key);
-      if ((previous?.status ?? previous?.outcome) !== display)
-        this.options.onProgress?.({ type: 'resource-delete-status', key, status: display });
-      this.observations.set(key, observation);
+      const observedAt = now();
+      deleting ||= observation.outcome === 'deleting';
+      if (
+        this.reportDeletionObservation(
+          key,
+          observation,
+          observedAt - started,
+          deleting && observedAt - lastReport >= 30_000
+        )
+      )
+        lastReport = observedAt;
       if (observation.outcome === 'absent') return true;
-      if (now() >= deadline || attempt + 1 >= attempts) break;
+      // A provider-reported deletion is an asynchronous job, not an ambiguous write outcome.
+      // Explicit polling overrides still cap both paths for callers and deterministic tests.
+      const deadline = started + (policy.timeoutMs ?? (deleting ? 10 * 60_000 : 30_000));
+      const attempts = policy.attempts ?? (deleting ? Infinity : 15);
+      if (observedAt >= deadline || attempt + 1 >= attempts) break;
       // eslint-disable-next-line no-await-in-loop -- fixed short interval, injected in deterministic tests.
-      await sleep(policy.intervalMs ?? 2_000);
+      await sleep(Math.min(policy.intervalMs ?? 2_000, Math.max(0, deadline - observedAt)));
     }
     return false;
   }
+  private reportDeletionObservation(
+    key: string,
+    observation: DeletionObservation,
+    elapsedMs: number,
+    waiting: boolean
+  ): boolean {
+    const display = observation.status ?? observation.outcome;
+    const previous = this.observations.get(key);
+    this.observations.set(key, observation);
+    if ((previous?.status ?? previous?.outcome) !== display) {
+      this.options.onProgress?.({ type: 'resource-delete-status', key, status: display });
+      return true;
+    }
+    if (waiting) {
+      this.options.onProgress?.({ type: 'resource-delete-wait', key, status: display, elapsedMs });
+      return true;
+    }
+    return false;
+  }
+
   private async observeDeletion(entry: StateResourceEntry): Promise<DeletionObservation> {
     if (!entry.id) return { outcome: 'unknown' };
     const adapter = getAdapter(entry.type);
@@ -315,7 +374,7 @@ export class DestroyExecutor {
         ? {
             ...entry,
             deletionPending: phase,
-            deletionCascade: entry.deletionCascade ?? this.options.cascades?.find((r) => r.parentKey === key),
+            deletionCascade: entry.deletionCascade ?? this.cascades.find((r) => r.parentKey === key),
           }
         : entry
     );
@@ -325,7 +384,7 @@ export class DestroyExecutor {
     const parent = this.state.resources.find((r) => `${r.type}.${r.name}` === key);
     const cascade =
       parent?.type === 'AccessPolicy'
-        ? parent.deletionCascade ?? this.options.cascades?.find((r) => r.parentKey === key)
+        ? parent.deletionCascade ?? this.cascades.find((r) => r.parentKey === key)
         : undefined;
     if (cascade) {
       for (const rule of cascade.rules) {
@@ -337,7 +396,11 @@ export class DestroyExecutor {
           id: rule.id,
           dependencies: [],
         });
-        if (absent.outcome !== 'absent') throw new UncertainDeleteError(key);
+        if (absent.outcome !== 'absent')
+          throw new UncertainDeleteError(
+            key,
+            this.state.resources.find((entry) => `${entry.type}.${entry.name}` === key)?.deletionFailure
+          );
       }
     }
     this.state = await this.options.store.write({
@@ -363,10 +426,13 @@ export class DestroyExecutor {
       }));
   }
   private uncertain(key: string, destroyed: string[]): DestroyResult {
+    const entry = this.state.resources.find((resource) => `${resource.type}.${resource.name}` === key);
+    const manualDeletionUrl =
+      entry && this.observations.get(key)?.outcome === 'present' ? this.activationTargetUrl(entry) : undefined;
     const error =
       this.observations.get(key)?.outcome === 'deleting'
         ? new DeleteInProgressError(key)
-        : new UncertainDeleteError(key);
+        : new UncertainDeleteError(key, entry?.deletionFailure, manualDeletionUrl);
     this.options.onProgress?.({ type: 'resource-failed', key, error });
     return { destroyed, pending: this.pending(), failure: { key, error } };
   }

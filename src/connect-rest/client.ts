@@ -17,12 +17,19 @@ import { Connection } from '@salesforce/core';
 import { BackoffPolicy, DEFAULT_BACKOFF_POLICY, retryWithBackoff } from '../retry/backoff.js';
 
 export type ConnectRestMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+export type MetadataDelete = { type: 'ObjectSourceTargetMap'; fullName: string };
+
+/** An operation-journal identity, dispatched through SOAP Metadata API rather than REST. */
+export function metadataDeletePath(operation: MetadataDelete): string {
+  return `/metadata/${operation.type}/${encodeURIComponent(operation.fullName)}`;
+}
 
 export type ConnectRestRequest = {
   method: ConnectRestMethod;
   path: string;
   body?: unknown;
   replayContract?: 'rejected-dependency-delete';
+  metadataDelete?: MetadataDelete;
 };
 
 /**
@@ -98,14 +105,21 @@ export class RealConnectRestClient implements ConnectRestClient {
   ) {}
 
   public async request<T = unknown>(req: ConnectRestRequest): Promise<T> {
+    if (
+      req.metadataDelete &&
+      (req.method !== 'DELETE' || req.path !== metadataDeletePath(req.metadataDelete) || req.body !== undefined)
+    )
+      throw new Error('Metadata deletion request identity is invalid.');
     return retryWithBackoff(
       () =>
         withTimeout(
-          this.connection.request<T>({
-            method: req.method,
-            url: req.path,
-            body: req.body === undefined ? undefined : JSON.stringify(req.body),
-          }),
+          req.metadataDelete
+            ? (this.deleteMetadata(req.metadataDelete) as Promise<T>)
+            : this.connection.request<T>({
+                method: req.method,
+                url: req.path,
+                body: req.body === undefined ? undefined : JSON.stringify(req.body),
+              }),
           req.method === 'GET' ? this.timeoutMs : this.mutationTimeoutMs
         ),
       this.backoffPolicy,
@@ -114,6 +128,19 @@ export class RealConnectRestClient implements ConnectRestClient {
       (error) => req.method === 'GET' && isRetryableConnectRestError(error),
       (attempt, error) => this.onRetry?.(req.method, req.path, attempt, error)
     );
+  }
+
+  private async deleteMetadata(operation: MetadataDelete): Promise<{ fullName: string; success: true }> {
+    const results = await this.connection.metadata.delete(operation.type, [operation.fullName]);
+    const result = results[0];
+    if (results.length !== 1 || result?.fullName !== operation.fullName || !result.success) {
+      const code = result?.errors?.[0]?.statusCode ?? 'UNKNOWN_ERROR';
+      throw Object.assign(new Error(`Metadata deletion failed for ${operation.type}.${operation.fullName}.`), {
+        name: code,
+        errorCode: code,
+      });
+    }
+    return { fullName: operation.fullName, success: true };
   }
 }
 

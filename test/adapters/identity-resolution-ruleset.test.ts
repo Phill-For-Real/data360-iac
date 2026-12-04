@@ -16,6 +16,10 @@
 import { expect } from 'chai';
 import { IdentityResolutionRulesetAdapter } from '../../src/adapters/identity-resolution-ruleset.js';
 import { FakeConnectRestClient } from '../../src/connect-rest/client.js';
+import { PlanEngine } from '../../src/plan/engine.js';
+import { DependencyGraph } from '../../src/graph/dependency-graph.js';
+import { LoadedManifest } from '../../src/manifest/types.js';
+import { emptyState } from '../../src/state/types.js';
 
 describe('IdentityResolutionRulesetAdapter', () => {
   it('lookup() matches on label -- this resource has no apiName/name', async () => {
@@ -63,6 +67,95 @@ describe('IdentityResolutionRulesetAdapter', () => {
       description: 'Resolves duplicate accounts',
     });
   });
+
+  for (const mode of ['unchanged', 'rule-change', 'ruleset-id-change', 'missing-declared-rule']) {
+    it(`plans the published GET shape without replaying generated defaults: ${mode}`, async () => {
+      const properties = {
+        configurationType: 'Account',
+        rulesetId: '',
+        label: 'Account Identity Resolution',
+        matchRules: [
+          {
+            label: 'exact_name',
+            criteria: [
+              {
+                entityName: 'ssot__Account__dlm',
+                fieldName: 'ssot__Name__c',
+                matchMethodType: 'exact',
+                shouldMatchOnBlank: false,
+              },
+            ],
+          },
+        ],
+        reconciliationRules: [
+          {
+            entityName: 'ssot__Account__dlm',
+            fields: [],
+            ruleType: 'lastupdated',
+            shouldIgnoreEmptyValue: true,
+            sources: [],
+          },
+        ],
+      };
+      const state = emptyState(
+        { orgId: 'org', instanceUrl: '', targetOrgAlias: 'test', dataSpace: 'default' },
+        'lineage'
+      );
+      state.resources = [
+        {
+          kind: 'resource',
+          type: 'IdentityResolutionRuleset',
+          name: 'account',
+          id: 'irr-1',
+          dependencies: [],
+          intentVersion: 1,
+          lastAppliedIntent: structuredClone(properties),
+        },
+      ];
+      const live: Record<string, unknown> = {
+        ...structuredClone(properties),
+        id: 'irr-1',
+        configurationType: 'account',
+        rulesetStatus: 'PUBLISHED',
+        reconciliationRules: [
+          ...(mode === 'missing-declared-rule'
+            ? []
+            : [
+                {
+                  ...properties.reconciliationRules[0],
+                  unifiedDmoName: 'UnifiedAccount__dlm',
+                  linkDmoName: 'AccountIdentityLink__dlm',
+                },
+              ]),
+          ...['Email', 'Phone', 'Address'].map((type) => ({
+            ...properties.reconciliationRules[0],
+            entityName: `ssot__ContactPoint${type}__dlm`,
+            unifiedDmoName: `UnifiedContactPoint${type}__dlm`,
+          })),
+        ],
+      };
+      delete live.rulesetId;
+      if (mode === 'rule-change') properties.reconciliationRules[0].shouldIgnoreEmptyValue = false;
+      if (mode === 'ruleset-id-change') properties.rulesetId = 'new-prefix';
+      const manifest: LoadedManifest = {
+        useCase: 'test',
+        dataSpace: 'default',
+        blocks: [{ type: 'IdentityResolutionRuleset', name: 'account', properties }],
+      };
+      const client = new FakeConnectRestClient();
+      client.on('GET', '/ssot/identity-resolutions/irr-1', () => live);
+      const plan = await new PlanEngine({
+        manifest,
+        state,
+        graph: DependencyGraph.build(manifest),
+        ctx: { client },
+      }).compute();
+      expect(plan.changes[0].action).to.equal(
+        mode === 'unchanged' ? 'no-op' : mode === 'ruleset-id-change' ? 'replace' : 'update-in-place'
+      );
+      expect(client.calls.every((request) => request.method === 'GET')).to.equal(true);
+    });
+  }
   for (const mode of ['absent', 'permission', 'wrong-id', 'wrong-code', 'deleting']) {
     it(`observes deletion using scoped provider evidence: ${mode}`, async () => {
       const client = new FakeConnectRestClient();

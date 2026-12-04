@@ -1,6 +1,7 @@
 # Data 360 API compatibility
 
-This plugin uses the Salesforce Connect REST API under `/ssot/`. Use the Salesforce
+This plugin uses the Salesforce Connect REST API under `/ssot/` and the Metadata API
+for mapping deletion. Use the Salesforce
 documentation for your API version and the command help for the supported manifest
 properties. Availability and behavior depend on the target org's features and
 permissions. Fake-client tests verify the plugin's behavior without credentials;
@@ -17,6 +18,9 @@ they do not establish compatibility with every Salesforce deployment.
   a collection response are interchangeable.
 - DLO field API names generally have a `__c` suffix. Use the API name when mapping
   fields or assigning governance tags.
+- Planning normalizes ingestion stream field labels and DLO response wrappers,
+  field names, and data spaces. Values omitted by GET are compared with recorded
+  intent; observable configuration drift still produces a change.
 - Collection results may be paginated or scoped. Missing collection entries do
   not establish that a resource is absent. Scaffold reports incomplete inventories
   and preserves external dependencies as read-only declarations by default.
@@ -43,8 +47,17 @@ they do not establish compatibility with every Salesforce deployment.
   granting them. Examples use public standard object and taxonomy names; replace
   them only with values appropriate for your environment.
 - Access policy rule writes use the parent policy's PUT rule endpoint. Rules do
-  not have a supported standalone delete endpoint. The plugin requires reviewed
-  cascade scope before allowing a parent deletion that removes rules.
+  not have a supported standalone delete endpoint. Normal destroy confirmation
+  authorizes the parent policy's rule cascade. The plugin records the live rule
+  inventory and confirms child absence before releasing tracking; protected rules
+  and incomplete inventories still block deletion.
+- Activation targets require manual deletion. Destroy displays the target's
+  org-specific record URL, waits for confirmation, verifies absence, and resumes
+  teardown. JSON and non-interactive runs report `MANUAL_DELETE_REQUIRED`;
+  `--auto-approve` skips only the initial destroy confirmation.
+- Data model object mappings are removed through Metadata API using their exact
+  `ObjectSourceTargetMap` identity. The owning stream remains blocked until a
+  Connect REST read confirms mapping absence. Unresolved writes are not replayed.
 - Rule configuration includes `ruleConsumer`. Valid category, effect, scope, and
   consumer combinations depend on the API and its enforcement support.
 - The access rule example forbids access to a record. Record-level access control
@@ -53,6 +66,10 @@ they do not establish compatibility with every Salesforce deployment.
 - Remote deletion can return before dependent resources are released. Recovery
   uses recorded operations and absence evidence; a timeout does not prove that a
   write failed.
+- Provider-reported asynchronous deletion is polled for up to ten minutes, with
+  waiting updates every 30 seconds. Unresolved outcomes retain state for read-only
+  reconciliation. Journals preserve safe provider codes and numeric status or
+  timeout metadata without storing provider error messages or response bodies.
 
 ## Private runtime data
 

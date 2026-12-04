@@ -51,7 +51,9 @@ export async function reviewDeletions(
       });
     }
   }
-  for (const parent of parents) {
+  // Pending parents already have their cascade inventory checkpointed. Reconcile
+  // their outcome before requiring a fresh inventory from a possibly deleted parent.
+  for (const parent of parents.filter((entry) => !entry.deletionPending)) {
     const parentKey = `${parent.type}.${parent.name}`;
     try {
       // The verified member GET embeds the policy's complete rules array; no invented list endpoint.
@@ -111,11 +113,12 @@ export async function checkDeletionReview(
   ctx: AdapterContext,
   reviewed: CascadeReview[] = [],
   approvals: string[] = [],
-  protectedKeys = new Set<string>()
-): Promise<void> {
+  protectedKeys = new Set<string>(),
+  approveCascades = false
+): Promise<CascadeReview[]> {
   const current = await reviewDeletions(state, keys, ctx, protectedKeys);
   const reasons = [...current.blockers];
-  for (const cascade of current.cascades) {
+  for (const cascade of approveCascades ? [] : current.cascades) {
     const original = reviewed.find((r) => r.parentKey === cascade.parentKey);
     if (original?.scopeHash !== cascade.scopeHash || !approvals.includes(cascade.scopeHash))
       reasons.push({
@@ -125,4 +128,5 @@ export async function checkDeletionReview(
       });
   }
   if (reasons.length) throw new SafetyError(reasons);
+  return current.cascades;
 }

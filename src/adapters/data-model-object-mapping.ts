@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { isRetryableConnectRestError } from '../connect-rest/client.js';
+import { isRetryableConnectRestError, metadataDeletePath } from '../connect-rest/client.js';
 import { RestAdapterBase } from './rest-adapter-base.js';
 import { AdapterContext, AdapterReadResult, DeletionObservation } from './types.js';
 import { collectionPath, withQuery } from './real-paths.js';
@@ -30,9 +30,9 @@ import { collectionPath, withQuery } from './real-paths.js';
  * sourced from the block's `dataSpaceName` property and defaulting to `"default"` when absent
  * (matching the real endpoint's own documented default).
  *
- * Only the finer-grained `field-mappings` sub-endpoints support partial updates; this adapter
- * doesn't model those in v1, so every field is classified `replace` -- any change destroys and
- * recreates the whole mapping.
+ * Partial updates are not modeled, so every field is classified `replace`. Deletion reads
+ * the mapping and deletes its ObjectSourceTargetMap through Metadata API. Connect REST
+ * rejects the last DLO mapping and prevents deleting mandatory field mappings individually.
  */
 export class DataModelObjectMappingAdapter extends RestAdapterBase {
   public readonly setLikePaths = ['fieldMapping'];
@@ -59,6 +59,25 @@ export class DataModelObjectMappingAdapter extends RestAdapterBase {
         properties: item,
       }),
     });
+  }
+
+  private static isScopedAbsence(error: unknown, properties: Record<string, unknown>): boolean {
+    const response = error as
+      | { statusCode?: number; status?: number; name?: string; errorCode?: string; message?: string }
+      | undefined;
+    const status = response?.statusCode ?? response?.status;
+    if (status !== undefined && status !== 404) return false;
+    if ((response?.errorCode ?? response?.name) !== 'NOT_FOUND') return false;
+    const match =
+      /^Object Source Target Map not found for the given Target Object Dev Name\s*:\s*(.*?)\s*,\s*Source Object Dev Name\s*:\s*(.*?)\s*$/.exec(
+        response?.message ?? ''
+      );
+    return (
+      typeof properties.sourceEntityDeveloperName === 'string' &&
+      typeof properties.targetEntityDeveloperName === 'string' &&
+      match?.[1] === properties.targetEntityDeveloperName &&
+      match?.[2] === properties.sourceEntityDeveloperName
+    );
   }
 
   private static matchesRequestedFields(item: Record<string, unknown>, properties: Record<string, unknown>): boolean {
@@ -101,6 +120,30 @@ export class DataModelObjectMappingAdapter extends RestAdapterBase {
     return livePairs.every((mapping) => wanted.has(mapping) || generated.has(mapping));
   }
 
+  private static isMemberAbsent(error: unknown, id: string): boolean {
+    const response = error as
+      | { statusCode?: number; status?: number; errorCode?: string; name?: string; message?: string }
+      | undefined;
+    const status = response?.statusCode ?? response?.status;
+    if (status !== undefined) return status === 404;
+    return (
+      (response?.errorCode ?? response?.name) === 'NOT_FOUND' &&
+      response?.message?.trim() === `Object Source Target Map not found for the given name : ${id}`
+    );
+  }
+
+  public async lookup(ctx: AdapterContext, lookupKey: Record<string, unknown>): Promise<AdapterReadResult> {
+    try {
+      return await super.lookup(ctx, lookupKey);
+    } catch (error) {
+      // This scoped GET uses NOT_FOUND instead of an empty collection when no mapping
+      // exists. Require the provider code and both requested identities; other errors
+      // must still stop creation before any write is dispatched.
+      if (DataModelObjectMappingAdapter.isScopedAbsence(error, lookupKey)) return undefined;
+      throw error;
+    }
+  }
+
   public async observeDeletion(ctx: AdapterContext, id: string): Promise<DeletionObservation> {
     try {
       const live = await this.read(ctx, id);
@@ -123,6 +166,30 @@ export class DataModelObjectMappingAdapter extends RestAdapterBase {
         ? { outcome: 'absent' }
         : { outcome: 'unknown' };
     }
+  }
+
+  public async delete(ctx: AdapterContext, id: string): Promise<void> {
+    let live: AdapterReadResult;
+    try {
+      live = await this.read(ctx, id);
+    } catch (error) {
+      if (DataModelObjectMappingAdapter.isMemberAbsent(error, id)) return;
+      throw error;
+    }
+    if (
+      live?.id !== id ||
+      typeof live.properties.sourceEntityDeveloperName !== 'string' ||
+      typeof live.properties.targetEntityDeveloperName !== 'string'
+    )
+      throw new Error('Mapping is unreadable or does not match the requested identity.');
+    const metadataDelete = { type: 'ObjectSourceTargetMap' as const, fullName: id };
+    const result = await ctx.client.request<{ fullName: string; success: boolean }>({
+      method: 'DELETE',
+      path: metadataDeletePath(metadataDelete),
+      metadataDelete,
+    });
+    if (result?.fullName !== id || result.success !== true)
+      throw new Error('Metadata mapping deletion was not acknowledged for the requested identity. State retained.');
   }
 
   public async create(ctx: AdapterContext, properties: Record<string, unknown>): Promise<AdapterReadResult> {
@@ -170,14 +237,20 @@ export class DataModelObjectMappingAdapter extends RestAdapterBase {
       typeof properties.targetEntityDeveloperName !== 'string'
     )
       return undefined;
-    const response = await ctx.client.request<Record<string, unknown>>({
-      method: 'GET',
-      path: withQuery(collectionPath(this.resourcePlural), {
-        dataspace: (properties.dataSpaceName as string | undefined) ?? 'default',
-        dloDeveloperName: properties.sourceEntityDeveloperName,
-        dmoDeveloperName: properties.targetEntityDeveloperName,
-      }),
-    });
+    let response: Record<string, unknown>;
+    try {
+      response = await ctx.client.request<Record<string, unknown>>({
+        method: 'GET',
+        path: withQuery(collectionPath(this.resourcePlural), {
+          dataspace: (properties.dataSpaceName as string | undefined) ?? 'default',
+          dloDeveloperName: properties.sourceEntityDeveloperName,
+          dmoDeveloperName: properties.targetEntityDeveloperName,
+        }),
+      });
+    } catch (error) {
+      if (DataModelObjectMappingAdapter.isScopedAbsence(error, properties)) return [];
+      throw error;
+    }
     // The verified scoped response is objectSourceTargetMaps. Pagination beyond this shape
     // has no verified contract here; an advertised continuation must remain unresolved.
     if (!Array.isArray(response.objectSourceTargetMaps) || response.nextPageUrl) return undefined;

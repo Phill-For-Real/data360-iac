@@ -81,18 +81,7 @@
           "type": "string"
         },
         "failure": {
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "enum": ["REQUEST_TIMEOUT", "UNKNOWN_ERROR"]
-            },
-            "timeoutMs": {
-              "type": "number"
-            }
-          },
-          "required": ["code"],
-          "additionalProperties": false
+          "$ref": "#/definitions/DeletionFailure"
         },
         "key": {
           "type": "string"
@@ -158,6 +147,22 @@
         "updatedAt",
         "version"
       ]
+    },
+    "DeletionFailure": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "statusCode": {
+          "type": "number"
+        },
+        "timeoutMs": {
+          "type": "number"
+        }
+      },
+      "required": ["code"],
+      "additionalProperties": false
     },
     "ReconciliationResult": {
       "type": "object",

@@ -46,6 +46,102 @@ describe('data360 destroy', () => {
     $$.restore();
   });
 
+  async function targetFixture() {
+    const fingerprint = {
+      orgId: testOrg.orgId,
+      instanceUrl: testOrg.instanceUrl,
+      targetOrgAlias: testOrg.username,
+      dataSpace: 'default',
+    };
+    const store = new StateStore(new StatePaths(dir, testOrg.username, 'default'));
+    const state = await store.read(fingerprint);
+    state.resources.push({
+      kind: 'resource',
+      type: 'ActivationTarget',
+      name: 'target',
+      id: 'target-1',
+      dependencies: [],
+    });
+    await store.write(state);
+    const manifestPath = join(dir, 'manifest.json');
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        useCase: 'test',
+        dataSpace: 'default',
+        resources: [
+          {
+            type: 'ActivationTarget',
+            name: 'target',
+            properties: { name: 'target', platformType: 'DataCloud', connector: {} },
+          },
+        ],
+      })
+    );
+    const live = { present: true };
+    const writes: string[] = [];
+    $$.fakeConnectionRequest = async (value) => {
+      const request = value as { method?: string; url?: string };
+      if (request.method !== 'GET') writes.push(String(request.url));
+      if (String(request.url).includes('/activation-targets/target-1')) {
+        if (!live.present)
+          throw Object.assign(new Error('Activation target not found for Id: target-1'), { name: 'ITEM_NOT_FOUND' });
+        return { id: 'target-1', status: 'ACTIVE' };
+      }
+      return null;
+    };
+    return { store, fingerprint, manifestPath, live, writes };
+  }
+
+  it('auto-approve still waits for manual target confirmation and clears state after absence', async () => {
+    const fixture = await targetFixture();
+    const prompt = $$.SANDBOX.stub(
+      Data360Destroy.prototype as unknown as { confirmManualDeletion: () => Promise<boolean> },
+      'confirmManualDeletion'
+    ).callsFake(async () => {
+      expect((await fixture.store.read(fixture.fingerprint)).resources).to.have.length(1);
+      fixture.live.present = false;
+      return true;
+    });
+    const result = await Data360Destroy.run([
+      '-f',
+      fixture.manifestPath,
+      '--target-org',
+      testOrg.username,
+      '--auto-approve',
+    ]);
+    expect(prompt.calledOnce).to.equal(true);
+    expect(result.destroyed).to.deep.equal(['ActivationTarget.target']);
+    expect((await fixture.store.read(fixture.fingerprint)).resources).to.have.length(0);
+    expect(fixture.writes).to.have.length(0);
+  });
+
+  it('JSON mode reports manual deletion without prompting or forgetting the target', async () => {
+    const fixture = await targetFixture();
+    const prompt = $$.SANDBOX.stub(
+      Data360Destroy.prototype as unknown as { confirmManualDeletion: () => Promise<boolean> },
+      'confirmManualDeletion'
+    );
+    let failure: Error | undefined;
+    try {
+      await Data360Destroy.run([
+        '-f',
+        fixture.manifestPath,
+        '--target-org',
+        testOrg.username,
+        '--auto-approve',
+        '--json',
+      ]);
+    } catch (error) {
+      failure = error as Error;
+    }
+    expect(failure?.name).to.equal('MANUAL_DELETE_REQUIRED');
+    expect(failure?.message).to.include('/lightning/r/ActivationTarget/target-1/view');
+    expect(prompt.called).to.equal(false);
+    expect((await fixture.store.read(fixture.fingerprint)).resources).to.have.length(1);
+    expect(fixture.writes).to.have.length(0);
+  });
+
   it('refuses to destroy a resource marked protect: true without an explicit override', async () => {
     const paths = new StatePaths(dir, testOrg.username, 'default');
     const store = new StateStore(paths);

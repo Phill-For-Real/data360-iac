@@ -48,4 +48,24 @@ describe('ActivationTargetAdapter', () => {
 
     expect(result?.id).to.equal('target-1');
   });
+
+  for (const [name, error, outcome] of [
+    ['SDK absence', { name: 'ITEM_NOT_FOUND', message: 'Activation target not found for Id: target-1' }, 'absent'],
+    ['HTTP absence', { statusCode: 404 }, 'absent'],
+    ['different identity', { name: 'ITEM_NOT_FOUND', message: 'Activation target not found for Id: other' }, 'unknown'],
+    [
+      'permission denial',
+      { statusCode: 403, name: 'ITEM_NOT_FOUND', message: 'Activation target not found for Id: target-1' },
+      'unknown',
+    ],
+    ['transport failure', { message: 'fetch failed' }, 'unknown'],
+  ] as const) {
+    it(`classifies deletion evidence for ${name}`, async () => {
+      const client = new FakeConnectRestClient();
+      client.on('GET', '/ssot/activation-targets/target-1', () => {
+        throw Object.assign(new Error(), error);
+      });
+      expect(await new ActivationTargetAdapter().observeDeletion({ client }, 'target-1')).to.deep.equal({ outcome });
+    });
+  }
 });

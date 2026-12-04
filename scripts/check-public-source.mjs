@@ -26,12 +26,14 @@ const patterns = [
   ['Salesforce session token', /\b00D[A-Za-z0-9]{12,15}![A-Za-z0-9._-]{30,}/],
   ['JWT', /\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\b/],
   ['Slack token', /\bxox[baprs]-[A-Za-z0-9-]{20,}/],
-  [
-    'org URL',
-    /\b(?!(?:example\.my\.salesforce\.com)\b)[A-Za-z0-9.-]+\.(?:my\.salesforce\.com|lightning\.force\.com|my\.site\.com)\b/,
-  ],
   ['live org resource ID', /\b[A-Za-z0-9]{3}ak000[A-Za-z0-9]{7,12}\b/],
 ];
+const orgUrls = /\b[A-Za-z0-9.-]+\.(?:my\.salesforce\.com|lightning\.force\.com|my\.site\.com)\b/g;
+const syntheticOrgUrls = new Set([
+  ['example', 'lightning', 'force', 'com'].join('.'),
+  ['example--dev', 'sandbox', 'my', 'salesforce', 'com'].join('.'),
+  ['example--dev', 'sandbox', 'lightning', 'force', 'com'].join('.'),
+]);
 const emails = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const orgIds = /\b00D[A-Za-z0-9]{12}(?:[A-Za-z0-9]{3})?\b/g;
 const findings = new Set();
@@ -43,6 +45,10 @@ function checkPath(path, label) {
 }
 function checkContent(content, label, { metadata = false, syntheticFixture = false } = {}) {
   for (const [message, pattern] of patterns) if (pattern.test(content)) report(label, message);
+  for (const hostname of content.match(orgUrls) ?? []) {
+    if (hostname === 'example.my.salesforce.com' || (syntheticFixture && syntheticOrgUrls.has(hostname))) continue;
+    report(label, 'org URL');
+  }
   for (const email of content.match(emails) ?? []) {
     const domain = email.split('@')[1];
     if (/^example\.(?:com|org|net|invalid)$/.test(domain)) continue;

@@ -32,7 +32,7 @@ describe('reviewed cascade execution', () => {
     await rm(directory, { recursive: true, force: true });
   });
   const fingerprint = { orgId: 'test', instanceUrl: '', targetOrgAlias: 'test', dataSpace: 'default' };
-  for (const mode of ['confirmed', 'uncertain', 'expanded', 'protected', 'unrelated'] as const)
+  for (const mode of ['confirmed', 'destroy-confirmation', 'uncertain', 'expanded', 'protected', 'unrelated'] as const)
     it(`retains ownership and enforces reviewed scope for ${mode}`, async () => {
       const store = new StateStore(new StatePaths(directory, 'test', 'default'));
       let state = await store.init(fingerprint);
@@ -71,7 +71,7 @@ describe('reviewed cascade execution', () => {
           return rule;
         });
       client.on('DELETE', '/ssot/data-governance/access-policies/policy', () => {
-        if (mode === 'confirmed' || mode === 'unrelated') exists = false;
+        if (mode === 'confirmed' || mode === 'destroy-confirmation' || mode === 'unrelated') exists = false;
         else throw new Error('Request timed out after 15000ms');
         return {};
       });
@@ -85,12 +85,13 @@ describe('reviewed cascade execution', () => {
         ctx: { client },
         protectedKeys: new Set(),
         deletionKeys: keys,
-        cascades: review.cascades,
-        cascadeApprovals: review.cascades.map((c) => c.scopeHash),
+        cascades: mode === 'destroy-confirmation' ? undefined : review.cascades,
+        cascadeApprovals: mode === 'destroy-confirmation' ? undefined : review.cascades.map((c) => c.scopeHash),
+        approveCascades: mode === 'destroy-confirmation',
         deletionPolling: { attempts: 1 },
       }).run();
       const after = await store.read(fingerprint);
-      if (mode === 'confirmed' || mode === 'unrelated') {
+      if (mode === 'confirmed' || mode === 'destroy-confirmation' || mode === 'unrelated') {
         expect(result.failure).to.equal(undefined);
         expect(after.resources.map((e) => e.name)).to.deep.equal(['unrelated']);
         expect(client.calls.filter((r) => r.method === 'DELETE')).to.have.length(1);

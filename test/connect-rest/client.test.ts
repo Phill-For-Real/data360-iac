@@ -16,9 +16,40 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import { Connection } from '@salesforce/core';
-import { FakeConnectRestClient, RealConnectRestClient, RequestTimeoutError } from '../../src/connect-rest/client.js';
+import {
+  FakeConnectRestClient,
+  RealConnectRestClient,
+  RequestTimeoutError,
+  metadataDeletePath,
+} from '../../src/connect-rest/client.js';
 
 describe('RealConnectRestClient', () => {
+  for (const outcome of ['success', 'rejected', 'lost-response', 'wrong-name'] as const) {
+    it(`dispatches mapping deletion through Metadata API and preserves replay protection: ${outcome}`, async () => {
+      const rest = sinon.stub();
+      const remove = sinon.stub().callsFake(async () => {
+        if (outcome === 'lost-response') throw new Error('fetch failed');
+        return [
+          { fullName: outcome === 'wrong-name' ? 'other' : 'mapping', success: outcome !== 'rejected', errors: [] },
+        ];
+      });
+      const connection = { request: rest, metadata: { delete: remove } } as unknown as Connection;
+      const client = new RealConnectRestClient(connection);
+      const metadataDelete = { type: 'ObjectSourceTargetMap' as const, fullName: 'mapping' };
+      let result: unknown;
+      let failure: unknown;
+      try {
+        result = await client.request({ method: 'DELETE', path: metadataDeletePath(metadataDelete), metadataDelete });
+      } catch (error) {
+        failure = error;
+      }
+      expect(remove.calledOnceWithExactly('ObjectSourceTargetMap', ['mapping'])).to.equal(true);
+      expect(rest.called).to.equal(false);
+      if (outcome === 'success') expect(result).to.deep.equal({ fullName: 'mapping', success: true });
+      else expect(failure).to.be.instanceOf(Error);
+    });
+  }
+
   it('retries a bare network-level failure (e.g. "fetch failed") and succeeds once the transient error clears', async () => {
     let calls = 0;
     const fakeConnection = {

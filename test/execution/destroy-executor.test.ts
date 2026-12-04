@@ -51,6 +51,67 @@ describe('DestroyExecutor', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  for (const failure of ['none', 'before-commit', 'after-commit']) {
+    it(`confirms mapping removal before deleting its stream: metadata failure=${failure}`, async () => {
+      const manifest = manifestFrom([
+        { type: 'DataStream', name: 'stream', properties: {} },
+        { type: 'DataModelObjectMapping', name: 'mapping', properties: {}, dependsOn: ['DataStream.stream'] },
+      ]);
+      const store = new StateStore(new StatePaths(dir, 'data360-prod', 'default'));
+      let state = await store.init(FINGERPRINT);
+      state.resources = [
+        entry('DataStream', 'stream', 'stream-1'),
+        entry('DataModelObjectMapping', 'mapping', 'mapping-1'),
+      ];
+      state = await store.write(state);
+      const client = new FakeConnectRestClient();
+      const path = '/ssot/data-model-object-mappings/mapping-1';
+      let mappingExists = true;
+      client.on('GET', path, () => {
+        if (!mappingExists) throw Object.assign(new Error('Mapping not found'), { statusCode: 404 });
+        return {
+          developerName: 'mapping-1',
+          sourceEntityDeveloperName: 'source__dll',
+          targetEntityDeveloperName: 'target__dlm',
+          status: 'ACTIVE',
+        };
+      });
+      client.on('DELETE', '/metadata/ObjectSourceTargetMap/mapping-1', () => {
+        if (failure === 'before-commit') throw new Error('Request timed out after 15000ms');
+        mappingExists = false;
+        if (failure === 'after-commit') throw new Error('Request timed out after 15000ms');
+        return { fullName: 'mapping-1', success: true };
+      });
+      client.on('DELETE', '/ssot/data-streams/stream-1?shouldDeleteDataLakeObject=true', () => {
+        expect(mappingExists).to.equal(false);
+        return {};
+      });
+      const result = await new DestroyExecutor({
+        graph: DependencyGraph.build(manifest),
+        state,
+        store,
+        ctx: { client },
+        protectedKeys: new Set(),
+        deletionPolling: { attempts: 1 },
+      }).run();
+      expect(
+        client.calls.filter((call) => call.method === 'DELETE' && call.path.startsWith('/metadata/'))
+      ).to.have.length(1);
+      const streamDeletes = client.calls.filter(
+        (call) => call.method === 'DELETE' && call.path.includes('data-streams')
+      );
+      if (failure === 'before-commit') {
+        expect(result.failure?.key).to.equal('DataModelObjectMapping.mapping');
+        expect(streamDeletes).to.have.length(0);
+        expect((await store.read(FINGERPRINT)).resources).to.have.length(2);
+      } else {
+        expect(result.failure).to.be.undefined;
+        expect(streamDeletes).to.have.length(1);
+        expect(result.destroyed).to.deep.equal(['DataModelObjectMapping.mapping', 'DataStream.stream']);
+      }
+    });
+  }
+
   it('destroys resources in the correct reverse topological order', async () => {
     const manifest = manifestFrom([
       { kind: 'resource', type: 'Connection', name: 'a', properties: {} },
@@ -85,6 +146,7 @@ describe('DestroyExecutor', () => {
       deletedOrder.push('DataLakeObject.c');
       return {};
     });
+    client.on('GET', '/ssot/data-lake-objects/dlo-1', () => ({ dataLakeObjects: [] }));
 
     const executor = new DestroyExecutor({ graph, state, store, ctx: { client }, protectedKeys: new Set() });
     const result = await executor.run();

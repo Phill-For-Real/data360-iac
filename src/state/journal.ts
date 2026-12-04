@@ -22,7 +22,8 @@ import { safeIntent } from '../plan/safe-intent.js';
 import { computePropertiesHash, stableStringify } from '../plan/properties-hash.js';
 import { StatePaths } from './paths.js';
 import { StateLock } from './lock.js';
-import { StateFile } from './types.js';
+import { StateFile, DeletionFailure } from './types.js';
+import { operationFailure } from './operation-failure.js';
 
 export type OperationIntent = {
   key: string;
@@ -54,7 +55,7 @@ export type OperationRecord = OperationIntent & {
   updatedAt: string;
   responseIdentifiers?: Record<string, string>;
   reconciliation?: string;
-  failure?: { code: 'REQUEST_TIMEOUT' | 'UNKNOWN_ERROR'; timeoutMs?: number };
+  failure?: DeletionFailure;
 };
 type JournalFile = { version: 1; records: OperationRecord[] };
 export class RecoveryRequiredError extends Error {
@@ -138,12 +139,20 @@ export class OperationJournal {
         !['prepared', 'dispatching', 'uncertain', 'confirmed', 'committed', 'rejected'].includes(record.phase)
       )
         throw new Error('Invalid recovery operation.');
-      if (
-        record.orgId !== this.state.orgFingerprint.orgId ||
-        record.dataSpace !== this.state.orgFingerprint.dataSpace ||
-        record.lineage !== this.state.lineage
-      )
-        throw new Error('Recovery journal scope or state lineage mismatch.');
+      if (record.orgId !== this.state.orgFingerprint.orgId || record.dataSpace !== this.state.orgFingerprint.dataSpace)
+        throw new Error(
+          `Recovery journal scope mismatch at ${this.file}: recorded org ${record.orgId} ` +
+            `(Data Space "${record.dataSpace}"), current org ${this.state.orgFingerprint.orgId} ` +
+            `(Data Space "${this.state.orgFingerprint.dataSpace}"). Preserve the journal and use its original org and Data Space.`
+        );
+      if (record.lineage !== this.state.lineage)
+        throw new Error(
+          `Recovery journal state lineage mismatch at ${this.file}: recorded lineage ${record.lineage}, ` +
+            `current lineage ${this.state.lineage}. The state may have been reset or replaced. ` +
+            'Preserve both files; restore the matching state from a verified backup, then run ' +
+            'data360 operations --reconcile with the same target org and Data Space. ' +
+            'Do not delete the journal or change its lineage to bypass recovery.'
+        );
     }
     if (new Set(data.records.map((r) => r.operationId)).size !== data.records.length)
       throw new Error('Duplicate recovery operation IDs.');
@@ -231,6 +240,9 @@ export class OperationJournal {
         r.key === key && r.phase === 'confirmed' ? { ...r, phase: 'committed', updatedAt: new Date().toISOString() } : r
       )
     );
+    // A lost response may be resolved by authoritative reads in the same executor run.
+    // Resume later writes only after all uncertain journal records are cleared.
+    this.paused = (await this.pending()).some((record) => record.phase === 'uncertain');
   }
   private mutate(fn: (records: OperationRecord[]) => OperationRecord[]): Promise<void> {
     const next = this.queue.then(async () => {
@@ -301,12 +313,13 @@ export class JournalClient implements ConnectRestClient {
           errorCode: 'DEPENDENCY_EXISTS',
         });
       }
-      const value = error as { timeoutMs?: number; message?: string };
-      const timeoutMs =
-        value?.timeoutMs ?? (Number(/^Request timed out after (\d+)ms$/.exec(value?.message ?? '')?.[1]) || undefined);
-      const failure = { code: timeoutMs ? ('REQUEST_TIMEOUT' as const) : ('UNKNOWN_ERROR' as const), timeoutMs };
+      const failure = operationFailure(error);
       await this.journal.phase(record.operationId, 'uncertain', { failure });
-      throw Object.assign(new RecoveryRequiredError([{ ...record, phase: 'uncertain', failure }]), { timeoutMs });
+      throw Object.assign(new RecoveryRequiredError([{ ...record, phase: 'uncertain', failure }]), {
+        errorCode: failure.code,
+        statusCode: failure.statusCode,
+        timeoutMs: failure.timeoutMs,
+      });
     }
   }
 }

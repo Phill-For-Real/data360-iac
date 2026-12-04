@@ -206,7 +206,19 @@ list under "Destroys" as no longer declared). Any resource with `"protect": true
 properties is refused — add that flag to any block in your own manifest to guard it. Remove the
 flag first if you really mean to destroy it, the same discipline as Terraform's
 `prevent_destroy`. By default it prompts for confirmation, same as `apply` — pass
-`--auto-approve` to skip the prompt (needed in CI, or when piping input non-interactively).
+`--auto-approve` to skip the initial prompt (needed in CI, or when piping input non-interactively).
+
+Activation targets use manual deletion. Destroy displays the record URL for your org and pauses
+while you delete the target in Salesforce. Confirm in the terminal to continue; the command
+verifies absence and removes the target from the state JSON before resuming teardown. This
+confirmation has no timeout and is required even with `--auto-approve`. JSON and non-interactive
+runs report `MANUAL_DELETE_REQUIRED` instead of prompting. An interrupted run keeps tracking;
+rerunning destroy resumes the same manual step or clears it if the target is already absent.
+
+Server-reported asynchronous deletion, including identity resolution's `DELETING` and
+`DELETING_OFFCORE` phases, is polled for up to ten minutes. Waiting updates appear every
+30 seconds. Destroy confirms absence before continuing and never repeats the DELETE.
+If the deadline expires, state is retained for `destroy --reconcile-only`.
 
 ## 5. Other commands
 
@@ -313,10 +325,11 @@ apply. A missing entry in a filtered list does not prove that no partial write o
 ### Uncertain deletions
 
 A timed-out DELETE is an uncertain write, not permission to issue another DELETE. The client
-now retries eligible GETs only. Destroy persists a `deletionPending` checkpoint before dispatch
-and retains it if the outcome cannot be confirmed. For activation targets, even a successful
-DELETE response is followed by a member GET; state is removed only after documented 404 absence.
-An `ACTIVE` response or a permission failure leaves the target tracked and blocks further writes.
+retries eligible GETs; DLO deletion also retries verified dependency rejections. Destroy persists
+a `deletionPending` checkpoint before dispatch and retains it if the outcome cannot be confirmed.
+Activation targets use manual deletion followed by member-GET absence verification. Existing
+pending API deletes are reconciled without replay. An `ACTIVE` response or a permission failure
+leaves the target tracked and blocks further writes.
 
 Inspect pending deletions without sending any mutations:
 
@@ -327,11 +340,11 @@ sf data360 destroy -f examples/asset-maintenance.json -o my-org --reconcile-only
 This mode checks recorded identities, repairs local tracking only when absence is confirmed,
 and leaves unrelated resources untouched. Unresolved outcomes return `UNCERTAIN_DELETE` with
 structured pending resource details. `--auto-approve` does not bypass reconciliation. Apply also
-refuses new writes while a delete checkpoint is unresolved. If a target remains present, inspect
-its service-side cleanup and request diagnostics; do not erase tracking or the checkpoint to
-force a retry. Successful legacy delete acknowledgements for other resource types retain their
-existing acknowledgement contract. AccessPolicy deletion additionally requires exact live
-cascade review and parent/child absence confirmation.
+refuses new writes while a delete checkpoint is unresolved. If a target remains present, rerun
+normal destroy for its manual deletion step; do not erase tracking or the checkpoint to force a
+retry. Successful legacy delete acknowledgements for other resource types retain their existing
+acknowledgement contract. AccessPolicy deletion additionally records the live cascade inventory
+and requires parent/child absence confirmation.
 
 Standalone `AccessPolicyRule` deletion returns `UNSUPPORTED_DELETE`. Removal and replacement
 are blocked before execution unless the parent is explicitly deleted in a reviewed cascade.
@@ -339,8 +352,10 @@ The parent is never deleted as an automatic workaround. `state rm` removes track
 reports `remoteDeleted: false`.
 
 When a delete is accepted but teardown is still running, the CLI polls read-only status at a
-fixed two-second interval (up to 15 reads and a 30-second polling budget; an in-flight bounded
-GET may finish after that budget). Status changes are printed. `DELETE_IN_PROGRESS` means the
+fixed two-second interval for up to ten minutes when the provider reports deletion in progress.
+Ambiguous outcomes retain the shorter limit of 15 reads and 30 seconds; an in-flight bounded
+GET may finish after the budget. Status changes and waiting updates every 30 seconds are printed.
+`DELETE_IN_PROGRESS` means the
 server is still deleting; keep tracking and use `--reconcile-only` to resume confirmation.
 That command does not repeat DELETE. For identity resolution, the SDK's recorded-ID-specific
 `ITEM_NOT_FOUND` response also confirms absence even if the SDK omits the numeric HTTP status.
@@ -356,6 +371,8 @@ Pending deletion details include a safe `lastFailure` classification when captur
 bodies, request bodies, credentials and resolved secrets are excluded. Older checkpoints do not
 contain the discarded error, so its cause cannot be reconstructed from an `ACTIVE` observation.
 A mapping that remains `ACTIVE` with its declared fields retains tracking and blocks new writes.
+Normal destroy reads the exact mapping identity, deletes its `ObjectSourceTargetMap` through
+Salesforce Metadata API, and confirms absence before deleting the owning data stream.
 `--reconcile-only` can confirm a mapping's absence using its recorded-name-specific `NOT_FOUND`
 response; a different name, permission error or unrelated error remains unresolved.
 
@@ -441,20 +458,23 @@ Saved plans are version `2`, bound to org, Data Space, lineage, state serial and
 Older, stale, mismatched or changed-safety plans are rejected. Executing a plan file also requires
 `--manifest` so its original intent can be checked.
 
-## Exact AccessPolicy cascade approval
+## AccessPolicy cascade approval
+
+Normal destroy confirmation authorizes deletion of a policy and its rules. No separate hash
+or review file is required. The command records the complete live rule inventory automatically,
+rechecks it immediately before dispatch, and blocks protected rules or incomplete inventories.
+`--auto-approve` also authorizes policy cascades when used with destroy. A read-only inventory
+is available separately:
 
 ```sh
 sf data360 destroy -f manifest.json -o my-org --review-out ./deletion-review.json --json
-sf data360 destroy -f manifest.json -o my-org --review-file ./deletion-review.json \
-  --approve-cascade SCOPE_HASH --auto-approve --json
 ```
 
-The read-only review enumerates all rules from the verified parent member GET, including
-untracked rules, and records the exact scope hash. Protected rules block deletion. Incomplete
-or inaccessible inventories block. `--approve-cascade` is repeatable for multiple parents;
-generic `--auto-approve` never approves an absent or expanded scope. Inventory is rechecked
-before execution and again immediately before parent dispatch. Changed scope needs a new review.
-Apply removals/replacements use the same review in the saved plan and the same scope-hash flag.
+Apply removals/replacements still require the exact cascade review in their saved plan and
+`--approve-cascade SCOPE_HASH` for each parent. For apply, generic `--auto-approve` does not
+authorize an absent or expanded scope. Changed scope needs a new reviewed plan. Destroy's
+`--review-file` and `--approve-cascade` flags remain accepted for compatibility; its normal
+confirmation authorizes the current checked inventory.
 
 Children remain tracked until parent deletion and all reviewed child absences are confirmed.
 Uncertain or failed deletion retains the parent, child records and recorded cascade inventory.

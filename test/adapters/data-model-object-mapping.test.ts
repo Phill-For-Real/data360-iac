@@ -18,6 +18,63 @@ import { DataModelObjectMappingAdapter } from '../../src/adapters/data-model-obj
 import { FakeConnectRestClient } from '../../src/connect-rest/client.js';
 
 describe('DataModelObjectMappingAdapter', () => {
+  it('reads the mapping and deletes the exact metadata component without field or REST object deletion', async () => {
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-model-object-mappings/mapping', () => ({
+      developerName: 'mapping',
+      sourceEntityDeveloperName: 'source__dll',
+      targetEntityDeveloperName: 'target__dlm',
+      fieldMappings: [{ developerName: 'primary', targetFieldDeveloperName: 'ssot__Id__c' }],
+    }));
+    client.on('DELETE', '/metadata/ObjectSourceTargetMap/mapping', (request) => {
+      expect(request.metadataDelete).to.deep.equal({ type: 'ObjectSourceTargetMap', fullName: 'mapping' });
+      return { fullName: 'mapping', success: true };
+    });
+    await new DataModelObjectMappingAdapter().delete({ client }, 'mapping');
+    expect(client.calls.map((call) => `${call.method} ${call.path}`)).to.deep.equal([
+      'GET /ssot/data-model-object-mappings/mapping',
+      'DELETE /metadata/ObjectSourceTargetMap/mapping',
+    ]);
+  });
+
+  it('does not replay a failed metadata deletion', async () => {
+    const client = new FakeConnectRestClient();
+    client.on('GET', '/ssot/data-model-object-mappings/mapping', () => ({
+      developerName: 'mapping',
+      sourceEntityDeveloperName: 'source__dll',
+      targetEntityDeveloperName: 'target__dlm',
+    }));
+    client.on('DELETE', '/metadata/ObjectSourceTargetMap/mapping', () => {
+      throw new Error('Request timed out after 15000ms');
+    });
+    let failure: Error | undefined;
+    try {
+      await new DataModelObjectMappingAdapter().delete({ client }, 'mapping');
+    } catch (error) {
+      failure = error as Error;
+    }
+    expect(failure?.message).to.include('timed out');
+    expect(client.calls.filter((call) => call.method === 'DELETE')).to.have.length(1);
+  });
+
+  for (const response of [
+    undefined,
+    { developerName: 'other' },
+    { developerName: 'mapping', sourceEntityDeveloperName: 'source__dll' },
+  ]) {
+    it('sends no deletion for an unreadable or mismatched mapping identity', async () => {
+      const client = new FakeConnectRestClient();
+      client.on('GET', '/ssot/data-model-object-mappings/mapping', () => response);
+      try {
+        await new DataModelObjectMappingAdapter().delete({ client }, 'mapping');
+        expect.fail('must stop');
+      } catch (error) {
+        expect(error).to.be.instanceOf(Error);
+      }
+      expect(client.calls.every((call) => call.method === 'GET')).to.equal(true);
+    });
+  }
+
   it('create() sends the required dataspace query param and uses the server-generated developerName as both id and apiName', async () => {
     const client = new FakeConnectRestClient();
     const adapter = new DataModelObjectMappingAdapter();
@@ -87,6 +144,46 @@ describe('DataModelObjectMappingAdapter', () => {
     expect(result?.id).to.equal('account_dlo_map_Account_DMO_12345');
   });
 
+  for (const mode of ['absent', 'http-404', 'wrong-source', 'wrong-target', 'wrong-code', 'permission', 'untyped']) {
+    it(`handles scoped lookup absence without hiding other failures: ${mode}`, async () => {
+      const client = new FakeConnectRestClient();
+      const key = { sourceEntityDeveloperName: 'account_dlo__dll', targetEntityDeveloperName: 'ssot__Account__dlm' };
+      const error = Object.assign(
+        new Error(
+          'Object Source Target Map not found for the given Target Object Dev Name : ' +
+            `${mode === 'wrong-target' ? 'other__dlm' : key.targetEntityDeveloperName}  , Source Object Dev Name : ` +
+            `${mode === 'wrong-source' ? 'other__dll' : key.sourceEntityDeveloperName} `
+        ),
+        mode === 'untyped'
+          ? {}
+          : {
+              name: mode === 'wrong-code' ? 'UNKNOWN_ERROR' : 'NOT_FOUND',
+              ...(mode === 'http-404' ? { statusCode: 404 } : {}),
+              ...(mode === 'permission' ? { statusCode: 403 } : {}),
+            }
+      );
+      client.on(
+        'GET',
+        '/ssot/data-model-object-mappings?dloDeveloperName=account_dlo__dll&dmoDeveloperName=ssot__Account__dlm',
+        () => {
+          throw error;
+        }
+      );
+      if (mode === 'absent' || mode === 'http-404') {
+        expect(await new DataModelObjectMappingAdapter().lookup({ client }, key)).to.be.undefined;
+      } else {
+        let failure: unknown;
+        try {
+          await new DataModelObjectMappingAdapter().lookup({ client }, key);
+        } catch (caught) {
+          failure = caught;
+        }
+        expect(failure).to.equal(error);
+      }
+      expect(client.calls.every((call) => call.method === 'GET')).to.equal(true);
+    });
+  }
+
   for (const scenario of [
     'committed',
     'wrong-field',
@@ -95,6 +192,7 @@ describe('DataModelObjectMappingAdapter', () => {
     'preexisting',
     'lookup-error',
     'unresolved',
+    'not-found-before-create',
   ]) {
     it(`reconciles a timed-out mapping create without replay: ${scenario}`, async () => {
       const client = new FakeConnectRestClient();
@@ -133,6 +231,14 @@ describe('DataModelObjectMappingAdapter', () => {
         '/ssot/data-model-object-mappings?dataspace=default&dloDeveloperName=account_dlo__dll&dmoDeveloperName=ssot__ContactPointAddress__dlm',
         () => {
           if (scenario === 'lookup-error') throw new Error('Permission denied');
+          if (!committed && scenario === 'not-found-before-create')
+            throw Object.assign(
+              new Error(
+                'Object Source Target Map not found for the given Target Object Dev Name : ' +
+                  `${desired.targetEntityDeveloperName}  , Source Object Dev Name : ${desired.sourceEntityDeveloperName} `
+              ),
+              { errorCode: 'NOT_FOUND' }
+            );
           if (!committed) return { objectSourceTargetMaps: scenario === 'preexisting' ? [candidate] : [] };
           return {
             objectSourceTargetMaps:
@@ -149,7 +255,7 @@ describe('DataModelObjectMappingAdapter', () => {
         committed = true;
         throw timeout;
       });
-      if (scenario === 'committed') {
+      if (scenario === 'committed' || scenario === 'not-found-before-create') {
         const result = await new DataModelObjectMappingAdapter().create({ client }, desired);
         expect(result?.id).to.equal('mapping-address');
       } else {

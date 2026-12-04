@@ -53,6 +53,7 @@ import { postAction, pollUntilStatus } from './status-poll.js';
  * `apiName`/`definitionType`/`dataSpaceName`). `update()` strips both before the real request.
  */
 export class IdentityResolutionRulesetAdapter extends RestAdapterBase implements AsyncJobAdapter {
+  public readonly setLikePaths = ['reconciliationRules'];
   public constructor() {
     super({
       type: 'IdentityResolutionRuleset',
@@ -60,6 +61,7 @@ export class IdentityResolutionRulesetAdapter extends RestAdapterBase implements
       listResponseKey: 'identityResolutions',
       fieldClassification: {
         configurationType: 'replace',
+        rulesetId: 'replace',
         matchRules: 'update',
         reconciliationRules: 'update',
         doesRunAutomatically: 'update',

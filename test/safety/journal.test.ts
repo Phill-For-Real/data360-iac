@@ -17,9 +17,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect } from 'chai';
-import { OperationJournal, JournalClient } from '../../src/state/journal.js';
+import { OperationJournal, JournalClient, RecoveryRequiredError } from '../../src/state/journal.js';
 import { FakeConnectRestClient } from '../../src/connect-rest/client.js';
 import { emptyState } from '../../src/state/types.js';
+import { DataLakeObjectAdapter } from '../../src/adapters/data-lake-object.js';
 describe('durable mutation journal', () => {
   let dir: string;
   beforeEach(async () => {
@@ -30,6 +31,46 @@ describe('durable mutation journal', () => {
   });
   const state = (): ReturnType<typeof emptyState> =>
     emptyState({ orgId: 'test-org', instanceUrl: '', targetOrgAlias: 'test', dataSpace: 'default' }, 'test-lineage');
+  for (const mismatch of ['lineage', 'org', 'dataSpace'] as const) {
+    it(`explains a ${mismatch} mismatch and preserves the journal without dispatching`, async () => {
+      const file = join(dir, 'journal.json');
+      const original = new OperationJournal(file, state());
+      await original.prepare(
+        { key: 'Connection.test', type: 'Connection', intent: {}, planId: 'p', operation: 'create' },
+        { method: 'POST', path: '/ssot/connections' }
+      );
+      const before = await readFile(file, 'utf8');
+      const current = state();
+      if (mismatch === 'lineage') current.lineage = 'new-lineage';
+      else if (mismatch === 'org') current.orgFingerprint.orgId = 'other-org';
+      else current.orgFingerprint.dataSpace = 'other-space';
+      const remote = new FakeConnectRestClient();
+      const client = new JournalClient(remote, new OperationJournal(file, current), {
+        key: 'Connection.next',
+        type: 'Connection',
+        intent: {},
+        planId: 'p',
+        operation: 'create',
+      });
+      let failure: Error | undefined;
+      try {
+        await client.request({ method: 'POST', path: '/ssot/connections' });
+      } catch (error) {
+        failure = error as Error;
+      }
+      expect(failure?.message).to.include(file);
+      if (mismatch === 'lineage') {
+        expect(failure?.message).to.include('recorded lineage test-lineage, current lineage new-lineage');
+        expect(failure?.message).to.include('restore the matching state');
+        expect(failure?.message).to.include('data360 operations --reconcile');
+      } else {
+        expect(failure?.message).to.include('scope mismatch');
+        expect(failure?.message).to.include(mismatch === 'org' ? 'other-org' : 'other-space');
+      }
+      expect(remote.calls).to.have.length(0);
+      expect(await readFile(file, 'utf8')).to.equal(before);
+    });
+  }
   it('does not replay a committed write whose response was lost, including after restart', async () => {
     const remote = new FakeConnectRestClient();
     let committed = false;
@@ -106,6 +147,95 @@ describe('durable mutation journal', () => {
     }
     expect(remote.calls).to.have.length(0);
   });
+
+  it('recognizes an SDK DLO dependency rejection and safely retries after its reference clears', async () => {
+    const remote = new FakeConnectRestClient();
+    let deletes = 0;
+    remote.on('DELETE', '/ssot/data-lake-objects/dlo-1', () => {
+      if (++deletes === 1)
+        throw Object.assign(
+          new Error('Data Lake Object dlo-1 is referenced elsewhere in Salesforce. Remove the usage and try again.'),
+          { name: 'DEPENDENCY_EXISTS' }
+        );
+      return {};
+    });
+    const journal = new OperationJournal(join(dir, 'journal.json'), state());
+    const client = new JournalClient(remote, journal, {
+      key: 'DataLakeObject.test',
+      type: 'DataLakeObject',
+      intent: {},
+      planId: 'test',
+      operation: 'delete',
+      remoteId: 'dlo-1',
+    });
+    await new DataLakeObjectAdapter().delete({ client, journaled: true }, 'dlo-1');
+    expect(deletes).to.equal(2);
+    expect((await journal.read()).map((record) => record.phase)).to.deep.equal(['rejected', 'confirmed']);
+  });
+
+  it('does not replay an ambiguous 500 even when it contains the DLO dependency code', async () => {
+    const remote = new FakeConnectRestClient();
+    remote.on('DELETE', '/ssot/data-lake-objects/dlo-1', () => {
+      throw Object.assign(
+        new Error('Data Lake Object dlo-1 is referenced elsewhere in Salesforce. Remove the usage and try again.'),
+        { name: 'DEPENDENCY_EXISTS', statusCode: 500 }
+      );
+    });
+    const journal = new OperationJournal(join(dir, 'journal.json'), state());
+    const client = new JournalClient(remote, journal, {
+      key: 'DataLakeObject.test',
+      type: 'DataLakeObject',
+      intent: {},
+      planId: 'test',
+      operation: 'delete',
+      remoteId: 'dlo-1',
+    });
+    let failure: unknown;
+    try {
+      await new DataLakeObjectAdapter().delete({ client, journaled: true }, 'dlo-1');
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).to.be.instanceOf(RecoveryRequiredError);
+    expect(remote.calls).to.have.length(1);
+    expect((await journal.pending())[0].phase).to.equal('uncertain');
+  });
+  for (const format of ['structured', 'envelope', 'unknown'] as const) {
+    it(`retains safe ${format} failure metadata without storing provider details`, async () => {
+      const remote = new FakeConnectRestClient();
+      const journal = new OperationJournal(join(dir, 'journal.json'), state());
+      remote.on('DELETE', '/ssot/activation-targets/test', () => {
+        if (format === 'envelope')
+          throw new Error('Message: DEPENDENCY_EXISTS\nHTTP response code: 400\nprivate-provider-details');
+        throw Object.assign(new Error('private-provider-details'), {
+          errorCode: format === 'structured' ? 'DEPENDENCY_EXISTS' : 'private-provider-details',
+          statusCode: 400,
+        });
+      });
+      const client = new JournalClient(remote, journal, {
+        key: 'ActivationTarget.test',
+        type: 'ActivationTarget',
+        intent: {},
+        planId: 'p',
+        operation: 'delete',
+        remoteId: 'test',
+      });
+      let failure: RecoveryRequiredError | undefined;
+      try {
+        await client.request({ method: 'DELETE', path: '/ssot/activation-targets/test' });
+      } catch (error) {
+        failure = error as RecoveryRequiredError;
+      }
+      expect(failure).to.be.instanceOf(RecoveryRequiredError);
+      expect((await journal.pending())[0].failure).to.deep.equal({
+        code: format === 'unknown' ? 'UNKNOWN_ERROR' : 'DEPENDENCY_EXISTS',
+        statusCode: 400,
+      });
+      expect((await journal.pending())[0].phase).to.equal('uncertain');
+      expect(await readFile(join(dir, 'journal.json'), 'utf8')).not.to.include('private-provider-details');
+      expect(remote.calls).to.have.length(1);
+    });
+  }
   it('pauses later queued mutations as soon as an earlier result becomes uncertain', async () => {
     const remote = new FakeConnectRestClient();
     remote.on('POST', '/ssot/connections', () => {

@@ -329,6 +329,27 @@ export function buildFakeOrg(manifest: LoadedManifest, failureToggle: FailureTog
         return {};
       }
 
+      if (type === 'DataModelObjectMapping') {
+        let exists = true;
+        const fields = ((props.fieldMapping ?? []) as Array<Record<string, unknown>>).map((field) => ({
+          ...field,
+          developerName: `${String(field.sourceFieldDeveloperName)}_fieldmap_${String(field.targetFieldDeveloperName)}`,
+        }));
+        const path = memberPath(config.resourcePlural, id);
+        client.on('GET', path, () => {
+          if (!exists)
+            throw Object.assign(new Error(`Object Source Target Map not found for the given name : ${id}`), {
+              name: 'NOT_FOUND',
+            });
+          return { ...props, developerName: id, fieldMappings: fields, status: 'ACTIVE' };
+        });
+        client.on('DELETE', `/metadata/ObjectSourceTargetMap/${encodeURIComponent(id)}`, () => {
+          exists = false;
+          return { fullName: id, success: true };
+        });
+        return { ...props, developerName: id, fieldMappings: fields, status: 'ACTIVE' };
+      }
+
       if (type === 'CalculatedInsight') {
         // CalculatedInsightAdapter.toReadResult uses the real `apiName` as `id` (there's no
         // separate numeric id for this resource) -- every member path (GET/PATCH/DELETE/action)
@@ -489,7 +510,16 @@ export function buildFakeOrg(manifest: LoadedManifest, failureToggle: FailureTog
           dloDeveloperName: resolveApiNameRef(props.sourceEntityDeveloperName),
           dmoDeveloperName: resolveApiNameRef(props.targetEntityDeveloperName),
         }),
-        () => ({ objectSourceTargetMaps: [] })
+        () => {
+          throw Object.assign(
+            new Error(
+              'Object Source Target Map not found for the given Target Object Dev Name : ' +
+                `${String(resolveApiNameRef(props.targetEntityDeveloperName))}  , Source Object Dev Name : ` +
+                `${String(resolveApiNameRef(props.sourceEntityDeveloperName))} `
+            ),
+            { name: 'NOT_FOUND', errorCode: 'NOT_FOUND' }
+          );
+        }
       );
     }
     if (block.type === 'ObjectAccessGrant') {
@@ -523,7 +553,14 @@ export function buildFakeOrg(manifest: LoadedManifest, failureToggle: FailureTog
         rule = { id: `${policyName}-rule`, ...(req.body as Record<string, unknown>) };
         return rule;
       });
-      client.on('GET', rulePath, () => rule);
+      client.on('GET', rulePath, () => {
+        if (!rule)
+          throw Object.assign(new Error(`AccessPolicy rule ${policyName}.${ruleName} not found`), {
+            name: 'RESOURCE_NOT_FOUND',
+            errorCode: 'RESOURCE_NOT_FOUND',
+          });
+        return rule;
+      });
     }
   }
 

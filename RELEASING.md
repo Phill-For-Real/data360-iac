@@ -7,8 +7,10 @@ identifiers in documentation and tests.
 
 Run `npm run check:public-source` before committing or preparing a release. It checks tracked
 and new source files and every index blob for private paths, identifying metadata, org URLs
-and IDs, and selected credential formats. Only the established synthetic org IDs in tests
-are exempted. Findings omit matched values. The `--history` option also checks all local
+and IDs, and selected credential formats. Established synthetic org IDs and a small,
+explicit set of example Lightning and sandbox hostnames are allowed only in tests;
+the documentation hostname `example.my.salesforce.com` is also allowed. Findings omit
+matched values. The `--history` option also checks all local
 reachable Git history and author/committer metadata; GitHub noreply email addresses are
 allowed in commit metadata. This targeted check complements a broader secret scanner.
 
@@ -49,6 +51,12 @@ Review every scanner finding, the exported file inventory, commit identities, an
 build/test results. If a credential is discovered, revoke or rotate it before publication.
 Use a fresh repository with only the reviewed new history. Keep private development history
 and runtime data in private storage.
+
+For subsequent updates, export the reviewed private commit again and apply the exported
+files to a clean branch of the existing public repository. Preserve its public history;
+never merge private branches or copy their Git objects. Review removed files as well as
+additions, run the same candidate checks, and push the public branch. Merge its pull
+request after both required CI checks pass.
 
 The `Public source safety` workflow runs the metadata guard and checksum-verified Gitleaks
 8.30.1 on the source and full reachable history. The `Build and tests` job validates the

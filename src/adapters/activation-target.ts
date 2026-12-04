@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 import { RestAdapterBase } from './rest-adapter-base.js';
+import { AdapterContext, DeletionObservation } from './types.js';
 
 /**
  * The simpler, connector-style activation destination (e.g. S3), `/ssot/activation-targets`.
@@ -41,5 +42,27 @@ export class ActivationTargetAdapter extends RestAdapterBase {
         return { filters: name !== undefined ? `masterLabel in ${name}` : undefined };
       },
     });
+  }
+
+  public async observeDeletion(ctx: AdapterContext, id: string): Promise<DeletionObservation> {
+    try {
+      const live = await this.read(ctx, id);
+      if (!live) return { outcome: 'unknown' };
+      const status = live.properties.status;
+      return typeof status === 'string'
+        ? { outcome: status.toUpperCase().includes('DELET') ? 'deleting' : 'present', status }
+        : { outcome: 'present' };
+    } catch (error) {
+      const response = error as
+        | { statusCode?: number; status?: number; errorCode?: string; name?: string; message?: string }
+        | undefined;
+      const status = response?.statusCode ?? response?.status;
+      if (status === 404) return { outcome: 'absent' };
+      if (status !== undefined) return { outcome: 'unknown' };
+      return (response?.errorCode ?? response?.name) === 'ITEM_NOT_FOUND' &&
+        response?.message === `Activation target not found for Id: ${id}`
+        ? { outcome: 'absent' }
+        : { outcome: 'unknown' };
+    }
   }
 }

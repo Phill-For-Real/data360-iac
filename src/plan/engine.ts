@@ -137,7 +137,7 @@ export class PlanEngine {
           : undefined;
         const comparison = compareManaged(
           desired,
-          observed,
+          comparable(block.type, observed, previous),
           adapter.fieldClassification,
           previous,
           adapter.clearablePaths,

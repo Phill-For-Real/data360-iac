@@ -212,6 +212,7 @@ export function convertObserved(type: string, observed: Record<string, unknown>,
     }
     if (type === 'DataStream') {
       raw.datastreamType = raw.datastreamType ?? raw.dataStreamType;
+      if (raw.dataAccessMode === 'INGEST') raw.dataAccessMode = 'Ingest';
       if (Array.isArray(raw.sourceFields))
         raw.sourceFields = raw.sourceFields.map((f: Record<string, unknown>) => ({
           ...(forComparison ? f : {}),
@@ -245,6 +246,18 @@ export function convertObserved(type: string, observed: Record<string, unknown>,
       }
       if (raw.datastreamType === 'INGESTAPI') raw.datastreamType = 'INGEST_API';
       result.conversions.push('DataStream response fields mapped to create fields; recordId remains output only');
+    }
+    if (type === 'DataLakeObject') {
+      raw.dataspaceInfo = raw.dataspaceInfo ?? raw.dataSpaceInfo;
+      const fieldInputs = raw.dataLakeFieldInputRepresentations ?? raw.dataLakeFieldInfoRepresentation;
+      if (Array.isArray(fieldInputs))
+        raw.dataLakeFieldInputRepresentations = fieldInputs.map((field: Record<string, unknown>) => ({
+          ...field,
+          // Standalone DLO fields acquire __c on creation; input names omit it.
+          name: typeof field.name === 'string' ? field.name.replace(/__c$/, '') : field.name,
+          isPrimaryKey: field.isPrimaryKey ?? false,
+        }));
+      result.conversions.push('DataLakeObject response field names and data space mapped to create fields');
     }
     if (type === 'Activation') {
       if (raw.attributesConfig) raw.attributesConfig = attributes(raw.attributesConfig, forComparison);
@@ -291,9 +304,31 @@ export function convertObserved(type: string, observed: Record<string, unknown>,
 }
 // Comparable observations preserve pass-through configuration and runtime outputs. Only
 // verified response/request transformations are applied, separately from scaffold filtering.
-export function comparable(type: string, live: Record<string, unknown>): Record<string, unknown> {
-  if (type === 'Activation' || type === 'DataStream' || type === 'DataModelObjectMapping')
-    return { ...live, ...convertObserved(type, live, true).properties };
+export function comparable(
+  type: string,
+  live: Record<string, unknown>,
+  previous?: Record<string, unknown>
+): Record<string, unknown> {
+  if (['Activation', 'DataStream', 'DataModelObjectMapping', 'DataLakeObject'].includes(type)) {
+    const observed = { ...live, ...convertObserved(type, live, true).properties };
+    if (type === 'DataStream' && (observed.connectorInfo as Record<string, unknown>)?.connectorType === 'IngestApi') {
+      const dlo = observed.dataLakeObjectInfo as Record<string, unknown> | undefined;
+      const previousDlo = previous?.dataLakeObjectInfo as Record<string, unknown> | undefined;
+      const priorFields = previousDlo?.dataLakeFieldInputRepresentations;
+      const fields = dlo?.dataLakeFieldInputRepresentations;
+      if (dlo && Array.isArray(fields) && Array.isArray(priorFields))
+        dlo.dataLakeFieldInputRepresentations = fields.map((field: Record<string, unknown>) => {
+          const prior = priorFields.find((candidate: Record<string, unknown>) => candidate.name === field.name) as
+            | Record<string, unknown>
+            | undefined;
+          // IngestApi GET reports technical field names as labels, not the schema's
+          // submitted labels. Use recorded intent for that unobservable value only;
+          // type/key/name drift and a newly declared label change remain detectable.
+          return field.label === field.name && prior?.label !== undefined ? { ...field, label: prior.label } : field;
+        });
+    }
+    return observed;
+  }
   if (type === 'IdentityResolutionRuleset' && live.configurationType === 'account')
     return { ...live, configurationType: 'Account' };
   return live;
@@ -302,6 +337,11 @@ export function unknownObservationPaths(type: string): string[] {
   if (type === 'Connection') return ['name', 'credentials'];
   if (type === 'DataStream')
     return ['connectionId', 'name', 'label', 'dataLakeObjectInfo.name', 'connectorInfo.connectorDetails'];
+  if (type === 'DataLakeObject') return ['name'];
+  if (type === 'DataTransform') return ['definition.version'];
+  // GET omits this create-only input. Its declared value can only be compared
+  // with recorded intent; changing it requires replacement, never a PATCH.
+  if (type === 'IdentityResolutionRuleset') return ['rulesetId'];
   return [];
 }
 
